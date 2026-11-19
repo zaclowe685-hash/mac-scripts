@@ -11,4 +11,4 @@ here=${0:A:h}
 echo "Helper review since $day (Sydney) = $HR_START"
 python3 -I $here/1_costs.py | tail -12
 python3 -I $here/2_runs.py > $HR_OUT/runs.txt; echo "\n$(wc -l < $HR_OUT/runs.txt | tr -d ' ') helper runs (list: $HR_OUT/runs.txt)"
-python3 -I $here/3_analysis.py | sed -n '1,/^C\./p'
+python3 -I $here/3_analysis.py | awk '/^D\./{exit} {print}' | cut -c1-200

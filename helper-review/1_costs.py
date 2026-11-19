@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Helper review 3-7 Nov 2026: cost of every API call by day/model/kind, plus per-helper-run detail."""
-import json, os, glob, sys, collections, datetime as dt
+import json, os, glob, sys, collections, datetime as dt, re
 
 ROOT = os.path.expanduser("~/.claude/projects")
 START = os.environ["HR_START"]  # UTC ISO, set by ./run
@@ -47,6 +47,11 @@ def kind_of(cwd, path):
     if first in GAMES or "subnortica" == first: return "game" if first != "subnortica" else "game-subnortica"
     return "nongame"
 
+# Game work started from ~ (e.g. CREED run from the home chat) used to count as non-game (fixed 20 Nov 2026, review 4).
+# A session whose tool calls mostly touch game folders (incl. ~/game-plans/<game>) counts as game.
+GAME_PATH = re.compile(r"(?:/Users/zac09/|~/)(?:game-plans/)?(?:" + "|".join(map(re.escape, GAMES + ["subnortica"])) + r")\b")
+ANY_PATH = re.compile(r"(?:/Users/zac09/|~/)[\w.-]+")
+
 def day(ts):
     return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(SYD).strftime("%a %d %b")
 
@@ -60,12 +65,18 @@ for f in files:
         if os.path.exists(mp):
             try: atype = json.load(open(mp)).get("agentType")
             except Exception: pass
-    cwd = ""
+    cwd = ""; mine = []; game_hits = path_hits = 0
     for line in open(f, errors="ignore"):
         try: d = json.loads(line)
         except Exception: continue
         cwd = d.get("cwd") or cwd
         m = d.get("message")
+        if isinstance(m, dict) and isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    s = json.dumps(b.get("input", {}))
+                    if ANY_PATH.search(s): path_hits += 1
+                    if GAME_PATH.search(s): game_hits += 1
         if not isinstance(m, dict) or not m.get("usage") or d.get("type") != "assistant": continue
         ts = d.get("timestamp", "")
         if ts < START: continue
@@ -74,7 +85,10 @@ for f in files:
         rec = dict(ts=ts, model=m.get("model"), fam=fam(m.get("model")), cost=c, tin=tin, out=out,
                    sub=sub, atype=atype or ("main" if not sub else "unknown"), kind=kind_of(cwd, f), file=f)
         old = calls.get(mid)
-        if not old or out >= old["out"]: calls[mid] = rec
+        if not old or out >= old["out"]: calls[mid] = rec; mine.append(mid)
+    if game_hits >= 5 and game_hits >= 0.5 * path_hits:
+        for mid in mine:
+            if calls.get(mid, {}).get("file") == f and calls[mid]["kind"] == "nongame": calls[mid]["kind"] = "game"
 
 json.dump(list(calls.values()), open(os.path.join(os.environ.get("HR_OUT", "/tmp/helper-review"), "calls.json"), "w"))
 

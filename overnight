@@ -245,9 +245,9 @@ Rules for the night:
 - When EVERY part of the brief is finished and checked, write {done} containing a short summary for Zac (what got done, what didn't, anything he must check). Never write it early: writing it ends the night."""
 
 HELPERS_ON = """- Helpers (Zac's rule): you own this job. You plan, decide, make the important edits and check everything. Hand small pieces to the cheap helpers when that saves a lot of reading (roughly 10k+ tokens of files, logs or output), not for one small file:
-  · Explore (Haiku): where is X, what calls Y, map a folder before you edit.
+  · Explore (Haiku): where is X, what calls Y, map a folder before you edit. Map code with Explore BEFORE reading it: never cat or Read whole code files just to understand them; read only the lines you will edit.
   · haiku-scout (Haiku, read-only): run tests or checks and report only what failed; read long logs and command output; check whether a build, run or render has finished; pull the needed parts out of long docs.
-  · sonnet-helper (Sonnet): a clearly specified build piece, mechanical edits across many files, tests from a spec. Read and check every change it makes before you commit.
+  · sonnet-helper (Sonnet): a clearly specified build piece, mechanical edits across many files, tests from a spec. Read and check every change it makes before you commit. Keep each run small (about 30 steps): split a big build into several pieces, one run each, instead of one long run.
   Give each helper an exact brief and ask for paths, line numbers and key lines back so you never re-read. Never use general-purpose, forks or a model override (those cost Opus prices), and never a Workflow. Note in {progress} which helpers did what, and say it in one line in {done}."""
 HELPERS_OFF = '- Do not use subagents: this is a game, and games are Opus only.'
 HELPERS_CREED = ('- Do not use subagents (games are Opus only), except the ONE allowed: subagent_type "creed-critic" '

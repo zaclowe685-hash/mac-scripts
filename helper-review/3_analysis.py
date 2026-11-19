@@ -3,7 +3,7 @@
 import json, os, glob, collections, datetime as dt, re
 HERE = os.environ.get("HR_OUT", "/tmp/helper-review")
 ROOT = os.path.expanduser("~/.claude/projects")
-START = os.environ["HR_START"]  # UTC ISO, set by ./run
+START = os.environ.get("HR_START") or (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")  # UTC ISO, set by ./run
 SYD = dt.timezone(dt.timedelta(hours=11))
 calls = json.load(open(f"{HERE}/calls.json")); runs = json.load(open(f"{HERE}/runs.json"))
 O_W1, O_R, O_OUT = 8.0, 0.20, 20.0   # Opus 1h write, cache read, output ($/M)
@@ -49,6 +49,7 @@ print(f"  total ${T:.2f}, {sum(bn.values())} calls, avg ctx {sum(c['tin'] for c 
 
 # ---------- C + D + E: scan main session files ----------
 GAMES = [l.strip() for l in open(os.path.expanduser("~/.claude/game-folders.txt")) if l.strip() and not l.startswith("#")]
+GAME_PATH = re.compile(r"(?:/Users/zac09/|~/)(?:game-plans/)?(?:" + "|".join(map(re.escape, GAMES + ["subnortica"])) + r")\b")
 big = []; costdiff = []; comments = []
 mains = sorted({c["file"] for c in calls if not c["sub"] and c["kind"] == "nongame" and c["fam"] == "opus"})
 sess_cost = collections.defaultdict(float)
@@ -93,12 +94,13 @@ for f in mains:
                             target = inp.get("file_path") or inp.get("url") or inp.get("command", "")[:90] or inp.get("prompt", "")[:60]
                             keep = name == "Read" and inp.get("file_path") in edited
                             if name in ("Agent", "Task", "SendMessage"): continue
+                            if GAME_PATH.search(str(target)): continue   # a game file read inside a mixed chat stays with Opus
                             big.append(dict(ts=ts[:16], sess=os.path.basename(f)[:8], proj=os.path.basename(os.path.dirname(f)).replace("-Users-zac09", "~"), tool=name, tok=int(tok), after=after, cost=round(carry, 3), keep=keep, target=str(target)[:90]))
     # D cost-state
     cs = [e for e in entries if e.get("type") == "cost-state"]
     if cs:
         costdiff.append((os.path.basename(f)[:8], cs[-1].get("totalCostUSD", 0), sess_cost.get(f.replace(".jsonl", ""), 0)))
-print("\nC. Big reads (>=2k tok) Opus pulled into non-game main sessions since 3 Nov:")
+print(f"\nC. Big reads (>=2k tok) Opus pulled into non-game main sessions since {START[:10]} (UTC):")
 print(f"  {len(big)} reads, carry cost ${sum(b['cost'] for b in big):.2f}; read-then-edited (keep with Opus): {sum(1 for b in big if b['keep'])} ${sum(b['cost'] for b in big if b['keep']):.2f}")
 bt = collections.defaultdict(lambda: [0, 0.0])
 for b in big:
