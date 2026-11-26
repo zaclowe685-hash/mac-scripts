@@ -16,6 +16,7 @@ cd "$HOME" || exit 1
 
 # Every real project folder. Add new ones here (or let /new-project do it).
 PROJECTS=(
+  "long-shot"
   "exam-lock"
   "creed"
   "voiceflow-pocket"
@@ -39,20 +40,19 @@ PROJECTS=(
   "overgrowth"
   "northern-beaches"
   "deck"
-  "physics-course"
   "grove"
   "payback"
   "ox-lab"
   abyssal basketball-game camping-map chess_game court-1v1 crimson-moon
   deep-field dinner-planner earth-impact escape-rooms forest-walk gap-map
-  glm-prompts hoopfeel house-walkthrough lumen meal-planner meridian
-  maine-country morning-briefing project-hub redline scripts specimen streetball-mine
+  hoopfeel house-walkthrough lumen meal-planner meridian
+  maine-country project-hub redline scripts specimen streetball-mine
   streetball-pro streetball-raw subtracker taskify taskify-starter tower_defence vinterheim
   desmos-fourier voiceflow voidstrike xenathel "Space Journey"
   hours mystery thornbridge dynasty long-night court-legends
   abandoned carve new-money npc-lab ox-lab-cloud ox-sims physarum
   replyd sever shallows stream-watch terminus
-  throwdown-fable throwdown-glm ox-alpha-ideas game-plans hq-context
+  throwdown-fable throwdown-glm ox-alpha-ideas game-plans
   "Comparison 1" "Comparison 2" pull-up keyring navier-stokes green-light snake-game riftwake
   silk vapour old-peninsula peninsula beacon car-kit
 )
