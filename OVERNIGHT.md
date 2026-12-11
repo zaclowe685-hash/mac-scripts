@@ -12,6 +12,18 @@ Python script that uses **no AI and no usage**. It's an alarm clock:
 4. At 5:41 it resumes **the same conversation**: "the usage limit has reset, carry on".
 5. At the deadline (default 06:00) Claude gets one "wrap up now" turn, then `REPORT.md` is written.
 
+**Since 11 Dec 2026, jobs are VISIBLE T3 Code threads** ("🌙 <name>" in the project's thread list, on
+the Mac or the phone). The script no longer runs Claude itself. It uses the `t3` command
+(`~/.t3/bin/t3 thread start/send/show`) to start the thread, answer any question Claude asks with
+"decide yourself", send "carry on" after a limit (T3's own "Resume after usage limits" setting usually
+gets there first, and then the script does nothing), and queue the wrap-up at the deadline. Zac
+reads the night in the thread itself, and he can type into it or press stop (pressing stop ends the
+job). If T3 isn't running, the script opens it in the background. Overnight threads are listed in
+`~/.overnight/t3-threads/` so `~/.claude/hooks/ask-before-helper.sh` turns every "ask Zac" into a
+no in them. It can't interrupt a thread that freezes (the `t3` command has no stop); it only logs it.
+`overnight start --hidden` (or `OVERNIGHT_HIDDEN=1`) runs the old headless `claude -p` described above.
+Starting a 3rd job at once prints a warning: on 10–11 Dec, nine jobs used the whole limit by 01:13.
+
 ## Using it
 
 Normally you just tell Claude "do this overnight" and the `/overnight` skill does all of this.

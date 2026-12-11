@@ -142,6 +142,58 @@ def notify(title, text):
         pass
 
 
+# ---------------------------------------------------------------- T3 Code threads (Zac, 11 Dec 2026)
+# New jobs run as VISIBLE T3 Code threads ("🌙 <name>"), so Zac can watch them live (Mac or phone) and read the
+# night's summary in the thread itself. This script stays the alarm clock: it starts the thread, answers any
+# question Claude asks, sends "carry on" after a usage limit (when T3's own auto-resume hasn't already), and
+# sends the wrap-up at the deadline. `overnight start --hidden` keeps the old headless `claude -p` way.
+T3_BIN = Path(ENV('T3_BIN', str(Path.home() / '.t3/bin/t3')))
+T3_APP = ENV('T3_APP', 'T3 Code (Nightly)')
+T3_MARKS = HOME / 't3-threads'  # one file per overnight thread: ~/.claude/hooks/ask-before-helper.sh turns asks into no
+T3_BUSY = ('running', 'starting', 'queued', 'pending', 'working')
+T3_STOPPED = ('interrupted', 'cancelled', 'canceled', 'stopped')
+SEND_WAIT_SECS = float(ENV('OVERNIGHT_SEND_WAIT_SECS', 300))  # a sent message must start a run within this long
+
+
+def t3(*args, stdin=None, timeout=120):
+    """Run the t3 CLI with --json and return its JSON (raises RuntimeError on failure)."""
+    r = subprocess.run([str(T3_BIN), *args, '--json'], input=stdin, capture_output=True, text=True, timeout=timeout)
+    out = r.stdout.strip()
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise RuntimeError((r.stderr or r.stdout).strip()[-400:] or f't3 exited {r.returncode}')
+
+
+def t3_mark(thread_id):
+    return T3_MARKS / re.sub(r'[^A-Za-z0-9_-]', '_', thread_id)
+
+
+def t3_app_running():
+    ps = subprocess.run(['ps', '-axo', 'command='], capture_output=True, text=True).stdout
+    return any(f'{T3_APP}.app/Contents/MacOS/' in l and 'bin.mjs' not in l for l in ps.splitlines())
+
+
+def t3_app_up():
+    """T3's server lives inside the app: open it (in the background) if it is not running."""
+    if t3_app_running():
+        return True
+    subprocess.run(['open', '-g', '-a', T3_APP], capture_output=True)
+    for _ in range(45):
+        time.sleep(2)
+        if t3_app_running():
+            time.sleep(15)  # give its server time to start listening
+            return True
+    return False
+
+
+def iso_local(s):
+    try:
+        return datetime.fromisoformat(str(s).replace('Z', '+00:00')).astimezone().replace(tzinfo=None)
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------- reading Claude's log
 
 def run_lines(logf):
@@ -290,6 +342,10 @@ class Job:
     def deadline(self):
         return datetime.fromisoformat(self.cfg['until'])
 
+    @property
+    def on_t3(self):
+        return self.cfg.get('engine') == 't3'  # jobs made before 11 Dec 2026 have no engine = hidden
+
     def persist(self):
         save(self.dir / 'state.json', self.st)
 
@@ -370,7 +426,10 @@ class Job:
 
     # -------------------------------------------------- one supervisor tick
     def finish(self, reason):
-        if self.claude_alive():
+        if self.on_t3:
+            if self.st.get('thread'):
+                t3_mark(self.st['thread']).unlink(missing_ok=True)
+        elif self.claude_alive():
             self.kill_claude('the night is over')
         self.st['status'] = 'finished' if reason != 'stopped by you' else 'stopped'
         self.st['end_reason'] = reason
@@ -381,7 +440,173 @@ class Job:
         self.write_report()
         notify('Overnight job finished', f'{self.name}: {reason}')
 
+    # -------------------------------------------------- T3 thread engine
+    def t3_send(self, prompt, kind):
+        """Start the job's thread (first time) or send it a message. A busy thread queues it as its next turn."""
+        st = self.st
+        if not t3_app_up():
+            self.event('T3 Code is not running and would not open: trying again shortly')
+            return
+        before = None
+        if st.get('thread'):
+            try:
+                before = t3('thread', 'show', st['thread'], '--messages', '0')['thread'].get('latestRunId')
+            except Exception:
+                pass
+            t3('thread', 'send', st['thread'], '-', stdin=prompt)
+        else:
+            project = self.cfg['project']
+            subprocess.run([str(T3_BIN), 'project', 'add', project], capture_output=True, text=True, timeout=60)
+            r = t3('thread', 'start', project, '-', '--title', f'🌙 {self.name}', '--provider', 'claudeAgent',
+                   '--model', self.cfg['model'], '--option', f'effort={self.cfg["effort"]}', stdin=prompt)
+            st['thread'] = st['sid'] = r['threadId']
+            T3_MARKS.mkdir(parents=True, exist_ok=True)
+            t3_mark(r['threadId']).write_text(str(self.dir))
+            try:
+                st['link'] = t3('thread', 'show', r['threadId'], '--messages', '0')['thread'].get('link')
+            except Exception:
+                pass
+            self.event(f'T3 thread started: {st.get("link") or r["threadId"]}')
+        st.update(sent_at=now().isoformat(), sent_before=before, awaiting=True, run_started=now().isoformat(),
+                  run_kind=kind, status='running')
+        st['runs'] = st.get('runs', 0) + 1
+        self.persist()
+
+    def tick_t3(self):
+        st = self.st
+        done = (self.dir / 'DONE').exists()
+        if (self.dir / 'STOP').exists():
+            return self.finish('stopped by you')
+        th = None
+        if st.get('thread'):
+            try:
+                th = t3('thread', 'show', st['thread'], '--messages', '3')
+            except Exception as e:
+                if not t3_app_up():
+                    self.event('T3 Code is not running and would not open: trying again shortly')
+                elif not st.get('show_error_logged'):
+                    st['show_error_logged'] = True
+                    self.event(f'could not read the T3 thread ({str(e)[:160]}): trying again')
+                    self.persist()
+                return
+            st['show_error_logged'] = False
+            t = th.get('thread') or {}
+            run, status = t.get('latestRunId'), str(t.get('status') or '').lower()
+            busy = bool(t.get('activeRunId')) or status in T3_BUSY
+            if st.get('awaiting'):
+                if run != st.get('sent_before'):
+                    st['awaiting'] = False
+                elif busy:
+                    st['sent_at'] = now().isoformat()  # queued behind the running turn: its wait starts when that ends
+                elif (now() - datetime.fromisoformat(st['sent_at'])).total_seconds() < SEND_WAIT_SECS:
+                    return  # the message we sent has not started a run yet
+                else:
+                    st['awaiting'] = False
+                    self.event('the message sent to the thread never started a run: sending it again')
+                    st['next_kind'] = st.get('run_kind') or 'crash'
+                    st['classified'] = run
+            # Claude asked a question (or the thread waits on something): answer for Zac, once per run
+            if t.get('pendingRequestCount') and st.get('answered') != run:
+                st['answered'] = run
+                self.event('Claude asked a question: answering "decide yourself"')
+                self.t3_send(PROMPT_NUDGE.format(**self.paths), st.get('run_kind') or 'nudge')
+                return
+            if busy:
+                st['status'], st['hold_until'] = 'running', None
+                mark = f'{t.get("itemCount")}|{t.get("updatedAt")}'
+                if mark != st.get('activity'):
+                    st['activity'], st['activity_at'], st['freeze_told'] = mark, now().isoformat(), False
+                elif (not st.get('freeze_told') and st.get('activity_at') and
+                      (now() - datetime.fromisoformat(st['activity_at'])).total_seconds() > 2 * SILENT_MINS * 60):
+                    st['freeze_told'] = True
+                    self.event(f'no activity in the thread for {2 * SILENT_MINS:.0f} min: it may be stuck')
+                if now() > self.deadline and not st.get('wrapup_sent'):
+                    st['wrapup_sent'] = True
+                    self.event('deadline reached: queued the wrap-up message for the end of this turn')
+                    self.t3_send(PROMPT_WRAPUP.format(**self.paths), 'wrapup')
+                elif now() > self.deadline + timedelta(minutes=GRACE_MINS + WRAPUP_MINS + 10):
+                    return self.finish(st.get('pending_reason') or 'time up (Claude was still mid-turn; the thread is left as it was)')
+                self.persist()
+                return
+            if run and run != st.get('classified'):
+                st['classified'] = run
+                st['hold_until'] = None
+                self.classify_t3(th, done)
+                if st.get('status') in ('finished', 'stopped'):
+                    return
+        if done:
+            return self.finish('done — Claude finished the brief')
+        if st.get('hold_until'):
+            if now() < datetime.fromisoformat(st['hold_until']):
+                return
+            self.event('limit hold over: telling the thread to carry on')
+            st['hold_until'] = None
+        if now() >= self.deadline:
+            if st.get('wrapup_sent') or not st.get('thread') or now() > self.deadline + timedelta(hours=1):
+                return self.finish(st.get('pending_reason') or 'time up')
+            st['wrapup_sent'] = True
+            self.event('deadline reached: asking Claude to wrap up')
+            return self.t3_send(PROMPT_WRAPUP.format(**self.paths), 'wrapup')
+        p = self.paths
+        if not st.get('thread'):
+            self.event('starting the T3 thread')
+            return self.t3_send(PROMPT_FIRST.format(**p), 'first')
+        kind = st.get('next_kind') or 'nudge'
+        prompt = {'limit': PROMPT_LIMIT, 'nudge': PROMPT_NUDGE, 'crash': PROMPT_CRASH}.get(kind, PROMPT_CRASH)
+        self.event(f'telling the thread to carry on ({kind})')
+        self.t3_send(prompt.format(**p), kind)
+
+    def classify_t3(self, th, done):
+        """A run in the thread just ended without the job being busy: why?"""
+        st, t = self.st, th.get('thread') or {}
+        status = str(t.get('status') or '').lower()
+        kind = st.get('run_kind')
+        if done:
+            return
+        if kind == 'wrapup':
+            return self.finish(st.get('pending_reason') or 'time up — Claude wrapped up')
+        if status in T3_STOPPED:
+            return self.finish('stopped in T3 (the stop button was pressed in the thread)')
+        last = next((str(m.get('text') or '') for m in reversed(th.get('messages') or []) if m.get('role') == 'assistant'), '')
+        err = ' '.join(str(x) for x in (th.get('error'), t.get('lastError')) if x)
+        limited = (t.get('lastErrorClass') == 'usage_limit' or (err and LIMIT_RE.search(err))
+                   or (len(last) < 300 and LIMIT_RESULT_RE.search(last)))
+        if limited:
+            when = iso_local(t['usageLimitResetAt']) + RESET_PAD if iso_local(t.get('usageLimitResetAt')) else None
+            weekly = False
+            if not when:
+                when, weekly = reset_time(err + '\n' + last)
+            why = (err or last).strip()[:160]
+            if weekly or (when and when > self.deadline):
+                st['pending_reason'] = ('the WEEKLY usage limit hit — it does not reset before the deadline'
+                                        if weekly else f'usage limit hit and it only resets at {when:%a %H:%M}, after the deadline')
+                self.event(f'LIMIT: {why}')
+                return self.finish(st['pending_reason'])
+            until = when or now() + timedelta(seconds=HOLD_SECS)
+            st.update(hold_until=until.isoformat(), status='holding', next_kind='limit')
+            st['limits'] = st.get('limits', 0) + 1
+            self.event(f'LIMIT: {why} — waiting until {until:%H:%M} (T3 may resume it by itself first)')
+        elif status == 'failed' or err:
+            st['crashes'] = st.get('crashes', 0) + 1
+            st['next_kind'] = 'crash'
+            self.event(f'the run failed: {err[:160]} (crash {st["crashes"]}/{MAX_CRASHES})')
+            if st['crashes'] > MAX_CRASHES:
+                return self.finish('Claude kept failing — see the thread')
+        else:
+            secs = self.run_secs()
+            st['nudges'] = st.get('nudges', 0) + 1
+            st['quick_nudges'] = st.get('quick_nudges', 0) + 1 if secs < STUCK_RUN_SECS else 0
+            self.event(f'Claude ended its turn without finishing (nudge {st["nudges"]}/{MAX_NUDGES})')
+            if st['quick_nudges'] >= 3:
+                return self.finish('Claude kept stopping straight away without finishing — it may be stuck or think it is done (see the thread)')
+            if st['nudges'] > MAX_NUDGES:
+                return self.finish('Claude kept stopping without finishing — see the thread')
+            st['next_kind'] = 'nudge'
+        self.persist()
+
     def tick(self):
+        if self.on_t3:
+            return self.tick_t3()
         st = self.st
         done = (self.dir / 'DONE').exists()
         if (self.dir / 'STOP').exists():
@@ -518,6 +743,8 @@ class Job:
         helpers = ', '.join(f'{k} ×{n}' for k, n in sorted(used.items(), key=lambda kv: -kv[1])) or 'none'
         if refused:
             helpers += f' ({refused} refused)'
+        if self.on_t3:
+            helpers = 'see the thread'
         if not helpers_allowed(self.cfg['project']):
             helpers += ' (game: helpers blocked)'
         r = [f'# Overnight report — {self.name}', '',
@@ -526,7 +753,8 @@ class Job:
              f'- Ran {started:%a %H:%M} → {now():%a %H:%M} · Claude runs: {self.st.get("runs", 0)} · '
              f'usage-limit waits: {self.st.get("limits", 0)} · nudges: {self.st.get("nudges", 0)} · '
              f'crashes: {self.st.get("crashes", 0)}',
-             f'- Helpers: {helpers}', '',
+             f'- Helpers: {helpers}'] + ([f'- T3 thread: 🌙 {self.name} · {self.st.get("link")}']
+                                         if self.st.get('link') else []) + ['',
              "## Claude's summary", '', done, '',
              '## Commits made tonight', '', '```', commits or '(none)', '```', '',
              '## Timeline', '', '```', events.strip(), '```', '',
@@ -646,7 +874,10 @@ def cmd_start(args):
     ap.add_argument('--seconds', type=float, help=argparse.SUPPRESS)  # tests
     ap.add_argument('--effort', default='high', choices=['low', 'medium', 'high', 'xhigh', 'max'])
     ap.add_argument('--model', default='claude-opus-5-5')
+    ap.add_argument('--hidden', action='store_true',
+                    help='old way: a headless claude -p nobody can see, instead of a visible T3 Code thread')
     a = ap.parse_args(args)
+    engine = 'hidden' if a.hidden or ENV('OVERNIGHT_HIDDEN') else 't3'
     project = Path(a.project).expanduser().resolve()
     brief = Path(a.brief).expanduser().resolve()
     if not project.is_dir():
@@ -672,6 +903,11 @@ def cmd_start(args):
                   ' — the job will wait for it, then start.' + (' WEEKLY limit: it will not run tonight.' if weekly else ''))
         elif r is None or r.returncode != 0 or '"is_error":true' in out.replace(' ', ''):
             sys.exit(f'Claude is not working, so the job was NOT started:\n  {out[-600:]}')
+    if engine == 't3':
+        if not T3_BIN.exists():
+            sys.exit(f't3 command not found ({T3_BIN}): open T3 Code once, or use --hidden')
+        if not t3_app_up():
+            sys.exit(f'T3 Code ({T3_APP}) is not running and would not open: open it, or use --hidden')
     name = re.sub(r'[^a-z0-9-]+', '-', (a.name or f'{project.name}-{now():%m%d-%H%M}').lower()).strip('-')
     d = JOBS / name
     if d.exists() and load(d / 'state.json', {}).get('status') in ACTIVE:
@@ -683,7 +919,7 @@ def cmd_start(args):
     until = now() + timedelta(seconds=a.seconds) if a.seconds else parse_until(a.until, a.hours)
     save(d / 'job.json', dict(name=name, project=str(project), brief_source=str(brief), until=until.isoformat(),
                               effort=a.effort, model=a.model, claude=claude, path=os.environ.get('PATH', ''),
-                              created=now().isoformat()))
+                              engine=engine, created=now().isoformat()))
     (d / 'PROGRESS.md').write_text(f'# Progress — {name}\n\n(Claude keeps this up to date during the night.)\n')
     save(d / 'state.json', {'status': 'starting'})
     warnings = []
@@ -696,9 +932,21 @@ def cmd_start(args):
                 warnings.append('the Mac is on BATTERY — plug it in or it may die overnight')
         except Exception:
             pass
+    # 10-11 Dec 2026: nine jobs at once used the whole 5-hour limit by 01:13 and spent the night waiting
+    others = [p.name for p in JOBS.iterdir() if p.name != name and load(p / 'state.json', {}).get('status') in ACTIVE]
+    if len(others) >= 2:
+        warnings.append(f'{len(others) + 1} jobs now running at once ({", ".join(others)} and this one). They share ONE '
+                        'usage limit: more than ~3 together tends to burn it in an hour or two, then they all wait')
     spawn_supervisor(name)
     time.sleep(1.5)
     print(f'overnight job "{name}" started — stops at {until:%a %H:%M}.')
+    if engine == 't3':
+        for _ in range(20):
+            link = load(d / 'state.json', {}).get('link')
+            if link:
+                break
+            time.sleep(1.5)
+        print(f'  watch it: the T3 thread "🌙 {name}"' + (f' · {link}' if link else ' (appears in T3 in a few seconds)'))
     print(f'  check:  overnight status {name}')
     print(f'  stop:   overnight stop {name}')
     print(f'  report: {d / "REPORT.md"} (written when it ends)')
@@ -725,6 +973,8 @@ def describe(name):
     out = ' · '.join(bits)
     if last:
         out += f'\n    last: {last[0]}'
+    if st.get('link'):
+        out += f'\n    thread: 🌙 {name} · {st["link"]}'
     if s in ('finished', 'stopped'):
         out += f'\n    report: {j.dir / "REPORT.md"}'
     return out
