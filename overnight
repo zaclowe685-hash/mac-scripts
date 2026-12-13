@@ -294,6 +294,10 @@ Rules for the night:
 {helpers}
 - Do not start anything that runs forever in the foreground (servers go in the background).
 - Stop starting big new pieces near {until}; the night ends then.
+- Waiting on something long (a render, bake, build) with nothing else useful to do meanwhile? Write {wait} with the
+  local time you expect it to finish (HH:MM) and, if you have it, the job's process id, e.g. `01:40 12345`, then end
+  your turn. The runner then leaves you alone until that time (or until that process exits) and wakes you to check.
+  Never end a turn to wait without writing {wait}: you would be told to carry on straight away, over and over.
 - When EVERY part of the brief is finished and checked, write {done} containing a short summary for Zac (what got done, what didn't, anything he must check). Never write it early: writing it ends the night."""
 
 HELPERS_ON = """- Helpers (Zac's rule): you own this job. You plan, decide, make the important edits and check everything. Hand small pieces to the cheap helpers when that saves a lot of reading (roughly 10k+ tokens of files, logs or output), not for one small file:
@@ -309,7 +313,11 @@ PROMPT_LIMIT = ('The usage limit has reset. Carry on with the brief exactly wher
                 'and git status first if you are unsure). Remember: when everything is finished, write {done}.')
 PROMPT_NUDGE = ('Zac is asleep, so nobody will answer: keep going on the brief ({brief}). If you were waiting on a '
                 'question, make the sensible call yourself and note it in {progress}. If EVERY part of the brief is '
-                'truly finished and checked, write {done} with the summary now. Otherwise carry on.')
+                'truly finished and checked, write {done} with the summary now. Otherwise carry on. If you are only '
+                'waiting on a long render/bake/build with nothing else to do, write {wait} with the finish time '
+                '(HH:MM) and its process id if known, e.g. `01:40 12345`, then end your turn: you will be woken then.')
+PROMPT_WAITED = ('Your wait is over ({why}). Check on what you were waiting for, then carry on with the brief '
+                 '({brief}). If you need to wait again, write {wait} again. When everything is finished, write {done}.')
 PROMPT_CRASH = ('Your last run stopped unexpectedly. Carry on with the brief ({brief}) from where you were — check '
                 '{progress} and git status first. When everything is finished, write {done}.')
 PROMPT_FRESH = ('(An earlier session on this job was lost. Before doing anything, read {progress} and check git log / '
@@ -333,7 +341,7 @@ class Job:
     @property
     def paths(self):
         p = dict(brief=self.dir / 'BRIEF.md', progress=self.dir / 'PROGRESS.md', done=self.dir / 'DONE',
-                 project=self.cfg['project'], until=self.deadline.strftime('%H:%M'))
+                 wait=self.dir / 'WAIT', project=self.cfg['project'], until=self.deadline.strftime('%H:%M'))
         p['helpers'] = (HELPERS_ON if helpers_allowed(p['project'])
                         else HELPERS_CREED if creed_critic(p['project']) else HELPERS_OFF).format(**p)
         return p
@@ -348,6 +356,35 @@ class Job:
 
     def persist(self):
         save(self.dir / 'state.json', self.st)
+
+    def wait_state(self):
+        """Claude's WAIT note ("HH:MM [pid]"): (still waiting?, why it ended / until when). Missing = (False, '')."""
+        f = self.dir / 'WAIT'
+        if not f.exists():
+            return False, ''
+        bits = f.read_text().split()
+        written = datetime.fromtimestamp(f.stat().st_mtime)
+        until = None
+        if bits:
+            try:
+                hh, mm = (int(x) for x in bits[0].split(':')[:2])
+                until = written.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if until < written - timedelta(minutes=5):
+                    until += timedelta(days=1)  # e.g. written 23:50 for 00:20
+            except ValueError:
+                until = None
+        until = min(until or written + timedelta(minutes=20), written + timedelta(hours=3))  # never park for ages
+        pid = next((int(b) for b in bits[1:] if b.isdigit()), None)
+        if pid:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False, f'process {pid} has finished'
+            except PermissionError:
+                pass
+        if now() >= until:
+            return False, f'it is {until:%H:%M}, the time you expected it to finish'
+        return True, f'{until:%H:%M}' + (f' or until process {pid} ends' if pid else '')
 
     def event(self, msg):
         line = f'{now():%a %H:%M:%S}  {msg}'
@@ -456,7 +493,10 @@ class Job:
             t3('thread', 'send', st['thread'], '-', stdin=prompt)
         else:
             project = self.cfg['project']
-            subprocess.run([str(T3_BIN), 'project', 'add', project], capture_output=True, text=True, timeout=60)
+            # Folders under ~ start in the one zac09 project (a path inside it); adding a project per
+            # folder made T3's New chat button ask which project every time (Zac, 12 Dec 2026).
+            if not Path(project).resolve().is_relative_to(Path.home().resolve()):
+                subprocess.run([str(T3_BIN), 'project', 'add', project], capture_output=True, text=True, timeout=60)
             r = t3('thread', 'start', project, '-', '--title', f'🌙 {self.name}', '--provider', 'claudeAgent',
                    '--model', self.cfg['model'], '--option', f'effort={self.cfg["effort"]}', stdin=prompt)
             st['thread'] = st['sid'] = r['threadId']
@@ -552,6 +592,14 @@ class Job:
             self.event('starting the T3 thread')
             return self.t3_send(PROMPT_FIRST.format(**p), 'first')
         kind = st.get('next_kind') or 'nudge'
+        if kind == 'waited':
+            waiting, why = self.wait_state()
+            if waiting:
+                return
+            (self.dir / 'WAIT').unlink(missing_ok=True)
+            why = why or 'the wait note was removed'
+            self.event(f'wait over ({why}): waking the thread')
+            return self.t3_send(PROMPT_WAITED.format(why=why, **p), 'nudge')
         prompt = {'limit': PROMPT_LIMIT, 'nudge': PROMPT_NUDGE, 'crash': PROMPT_CRASH}.get(kind, PROMPT_CRASH)
         self.event(f'telling the thread to carry on ({kind})')
         self.t3_send(prompt.format(**p), kind)
@@ -592,7 +640,11 @@ class Job:
             self.event(f'the run failed: {err[:160]} (crash {st["crashes"]}/{MAX_CRASHES})')
             if st['crashes'] > MAX_CRASHES:
                 return self.finish('Claude kept failing — see the thread')
+        elif self.wait_state()[0]:
+            st['next_kind'], st['quick_nudges'] = 'waited', 0
+            self.event(f'Claude is waiting on a long job: leaving it alone until {self.wait_state()[1]}')
         else:
+            (self.dir / 'WAIT').unlink(missing_ok=True)  # a stale note from an earlier wait
             secs = self.run_secs()
             st['nudges'] = st.get('nudges', 0) + 1
             st['quick_nudges'] = st.get('quick_nudges', 0) + 1 if secs < STUCK_RUN_SECS else 0
