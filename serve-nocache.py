@@ -14,6 +14,28 @@ DIRECTORY = os.path.expanduser(sys.argv[1])
 PORT = int(sys.argv[2])
 
 
+# Cross-origin isolation, like the live site: if the project's `_headers` file
+# (Cloudflare/Netlify style) sends Cross-Origin-* headers for `/*`, send them
+# here too, so SharedArrayBuffer works locally (GAMBIT's 4-thread Stockfish).
+# Projects without those lines in `_headers` get nothing extra.
+def isolation_headers():
+    out, block = [], None
+    try:
+        for line in open(os.path.join(DIRECTORY, '_headers')):
+            if line.strip() and not line[0].isspace():
+                block = line.strip()
+            elif block == '/*' and ':' in line:
+                name, value = (s.strip() for s in line.split(':', 1))
+                if name.lower().startswith('cross-origin-'):
+                    out.append((name, value))
+    except OSError:
+        pass
+    return out
+
+
+ISOLATION = isolation_headers()
+
+
 class NoCacheHandler(http.server.SimpleHTTPRequestHandler):
     # Browsers can open connections before sending a request. Limit idle time,
     # and serve connections independently so one cannot block the whole app.
@@ -23,6 +45,8 @@ class NoCacheHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
         self.send_header('Pragma', 'no-cache')
         self.send_header('Expires', '0')
+        for name, value in ISOLATION:
+            self.send_header(name, value)
         super().end_headers()
 
     # Pretty routes, GitHub Pages style: a path that is not a file or folder
