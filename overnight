@@ -152,6 +152,7 @@ T3_APP = ENV('T3_APP', 'T3 Code (Nightly)')
 T3_MARKS = HOME / 't3-threads'  # one file per overnight thread: ~/.claude/hooks/ask-before-helper.sh turns asks into no
 T3_BUSY = ('running', 'starting', 'queued', 'pending', 'working')
 T3_STOPPED = ('interrupted', 'cancelled', 'canceled', 'stopped')
+GAME_RUNS = Path('/tmp/creed-game-runs.log')  # tools/godot.sh appends one line per finished CREED game run
 SEND_WAIT_SECS = float(ENV('OVERNIGHT_SEND_WAIT_SECS', 300))  # a sent message must start a run within this long
 
 
@@ -294,6 +295,9 @@ Rules for the night:
 {helpers}
 - Do not start anything that runs forever in the foreground (servers go in the background).
 - Stop starting big new pieces near {until}; the night ends then.
+- Sharing the Mac's one game window / run slots with other jobs? Never sit idle in the queue: while your run waits its
+  turn, do the next piece of code, read results, or plan. If you truly have nothing else, write {wait} with a SHORT
+  guess and your run's process id: the runner also wakes you the moment ANY game run ends (the window has moved on).
 - Waiting on something long (a render, bake, build) with nothing else useful to do meanwhile? Write {wait} with the
   local time you expect it to finish (HH:MM) and, if you have it, the job's process id, e.g. `01:40 12345`, then end
   your turn. The runner then leaves you alone until that time (or until that process exits) and wakes you to check.
@@ -373,7 +377,7 @@ class Job:
                     until += timedelta(days=1)  # e.g. written 23:50 for 00:20
             except ValueError:
                 until = None
-        until = min(until or written + timedelta(minutes=20), written + timedelta(hours=3))  # never park for ages
+        until = min(until or written + timedelta(minutes=20), written + timedelta(hours=1))  # never park for ages
         pid = next((int(b) for b in bits[1:] if b.isdigit()), None)
         if pid:
             try:
@@ -382,6 +386,33 @@ class Job:
                 return False, f'process {pid} has finished'
             except PermissionError:
                 pass
+        ended = self.game_run_ended_since(written)
+        if ended:
+            return False, ended
+        return self.wait_until(until, pid)
+
+    def game_run_ended_since(self, since):
+        """CREED hand-over (Zac, 15 Dec 2026): tools/godot.sh logs every finished game run to GAME_RUNS. The moment
+        one ends, a job waiting on the shared game window/run slots is woken, instead of sleeping to its guessed time."""
+        if not (Path(self.cfg['project']) / 'tools' / 'godot.sh').exists() or not GAME_RUNS.exists():
+            return ''
+        seen = self.st.get('game_run_seen', 0)
+        last = None
+        try:
+            for line in GAME_RUNS.read_text(errors='replace').splitlines()[-50:]:
+                bits = line.split(' ', 3)
+                if bits and bits[0].isdigit() and int(bits[0]) > max(seen, since.timestamp()):
+                    last = bits
+        except OSError:
+            return ''
+        if not last:
+            return ''
+        self.st['game_run_seen'] = int(last[0])
+        args = last[3] if len(last) > 3 else ''
+        return (f'a game run just ended (exit {last[1]}: {args[:160]}), so the game window / run slot has moved on. '
+                f'If it was yours, read its results now; if yours is still queued, do other useful work meanwhile')
+
+    def wait_until(self, until, pid):
         if now() >= until:
             return False, f'it is {until:%H:%M}, the time you expected it to finish'
         return True, f'{until:%H:%M}' + (f' or until process {pid} ends' if pid else '')
