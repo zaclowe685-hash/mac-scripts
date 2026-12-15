@@ -957,6 +957,7 @@ def cmd_start(args):
     ap.add_argument('--seconds', type=float, help=argparse.SUPPRESS)  # tests
     ap.add_argument('--effort', default='high', choices=['low', 'medium', 'high', 'xhigh', 'max'])
     ap.add_argument('--model', default='claude-opus-5-5')
+    ap.add_argument('--battery', action='store_true', help='start even on battery (normally refused)')
     ap.add_argument('--hidden', action='store_true',
                     help='old way: a headless claude -p nobody can see, instead of a visible T3 Code thread')
     a = ap.parse_args(args)
@@ -1012,7 +1013,14 @@ def cmd_start(args):
         try:
             batt = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True).stdout
             if 'AC Power' not in batt:
+                # 15 Dec 2026: five CREED jobs died at 04:40 when the battery ran out; the morning was lost
+                if not a.battery:
+                    shutil.rmtree(d)
+                    sys.exit('the Mac is on BATTERY, so the job was NOT started: plug the charger in '
+                             '(or add --battery to run anyway)')
                 warnings.append('the Mac is on BATTERY — plug it in or it may die overnight')
+        except SystemExit:
+            raise
         except Exception:
             pass
     # 10-11 Dec 2026: nine jobs at once used the whole 5-hour limit by 01:13 and spent the night waiting
