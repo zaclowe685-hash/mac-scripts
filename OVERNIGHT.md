@@ -11,9 +11,10 @@ Python script that uses **no AI and no usage**. It's an alarm clock:
 3. The script reads "5:40am" (ordinary text matching, not AI) and waits.
 4. At 5:41 it resumes **the same conversation**: "the usage limit has reset, carry on".
 5. At the deadline (default 05:30) Claude gets one "wrap up now" turn, then `REPORT.md` is written.
-   **Over the summer holidays the default is 09:00** (Zac, 18 Dec 2026): any job started up to
-   26 Jan 2027 (`HOLIDAY_LAST_DAY` near `parse_until` in the script) stops at 09:00 unless `--until`
-   says otherwise, then the default goes back to 05:30 by itself. A job that finishes early still ends early.
+   **Over the summer holidays the default is 09:00** (Zac, 18 Dec 2026): any job whose morning is
+   still in the holidays stops at 09:00 unless `--until` says otherwise. School goes back on
+   29 Jan 2027 (`SCHOOL_BACK` near `parse_until` in the script), so the last 09:00 morning is 28 Jan;
+   a job started on the evening of the 28th gets 05:30, and so does every job after that. A job that finishes early still ends early.
 
 **Since 11 Dec 2026, jobs are VISIBLE T3 Code threads** ("🌙 <name>" in the project's thread list, on
 the Mac or the phone). The script no longer runs Claude itself. It uses the `t3` command
