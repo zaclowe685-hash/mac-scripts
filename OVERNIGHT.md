@@ -10,7 +10,10 @@ Python script that uses **no AI and no usage**. It's an alarm clock:
 2. Claude hits the limit and prints something like `You've hit your session limit · resets 5:40am`.
 3. The script reads "5:40am" (ordinary text matching, not AI) and waits.
 4. At 5:41 it resumes **the same conversation**: "the usage limit has reset, carry on".
-5. At the deadline (default 06:00) Claude gets one "wrap up now" turn, then `REPORT.md` is written.
+5. At the deadline (default 05:30) Claude gets one "wrap up now" turn, then `REPORT.md` is written.
+   **Over the summer holidays the default is 09:00** (Zac, 18 Dec 2026): any job started up to
+   26 Jan 2027 (`HOLIDAY_LAST_DAY` near `parse_until` in the script) stops at 09:00 unless `--until`
+   says otherwise, then the default goes back to 05:30 by itself. A job that finishes early still ends early.
 
 **Since 11 Dec 2026, jobs are VISIBLE T3 Code threads** ("🌙 <name>" in the project's thread list, on
 the Mac or the phone). The script no longer runs Claude itself. It uses the `t3` command
@@ -29,7 +32,7 @@ Starting a 3rd job at once prints a warning: on 10–11 Dec, nine jobs used the 
 Normally you just tell Claude "do this overnight" and the `/overnight` skill does all of this.
 
 ```
-overnight start <project-folder> <brief.md> --name <name> [--until 06:00 | --hours 8] [--effort high]
+overnight start <project-folder> <brief.md> --name <name> [--until 05:30 | --hours 8] [--effort high]
 overnight status            # every job: RUNNING / HOLDING (waiting for the limit) / FINISHED
 overnight log <name>        # its timeline
 overnight stop <name>
