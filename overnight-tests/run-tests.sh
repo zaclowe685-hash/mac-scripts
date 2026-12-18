@@ -4,6 +4,9 @@
 HERE=${0:A:h}
 export OVERNIGHT_HOME=$(mktemp -d /tmp/overnight-test.XXXX)
 export OVERNIGHT_NO_LAUNCHD=1 OVERNIGHT_SKIP_PREFLIGHT=1
+# Headless engine: the fake Claude only works there, and it keeps test jobs out of T3 Code
+# (they once left /tmp projects + 30 junk 🌙 threads behind, 17 Dec 2026).
+export OVERNIGHT_HIDDEN=1
 export CLAUDE_BIN=$HERE/fake-claude.py
 export OVERNIGHT_TICK=1 OVERNIGHT_HOLD_SECS=5 OVERNIGHT_SILENT_MINS=0.1 OVERNIGHT_RETRY_LOOP_SECS=5
 export OVERNIGHT_QUICK_EXIT_SECS=4 OVERNIGHT_GRACE_MINS=0.1 OVERNIGHT_WRAPUP_MINS=0.5 OVERNIGHT_MAX_NUDGES=5

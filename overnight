@@ -525,10 +525,11 @@ class Job:
             t3('thread', 'send', st['thread'], '-', stdin=prompt)
         else:
             project = self.cfg['project']
-            # Folders under ~ start in the one zac09 project (a path inside it); adding a project per
-            # folder made T3's New chat button ask which project every time (Zac, 12 Dec 2026).
+            # Every thread starts in the one zac09 project (any path inside ~). NEVER `t3 project add`:
+            # a second project makes T3's New chat button ask which project (Zac, 12 + 18 Dec 2026).
+            # A folder outside ~ (e.g. /tmp) starts in ~ instead; the brief still names the real folder.
             if not Path(project).resolve().is_relative_to(Path.home().resolve()):
-                subprocess.run([str(T3_BIN), 'project', 'add', project], capture_output=True, text=True, timeout=60)
+                project = str(Path.home())
             r = t3('thread', 'start', project, '-', '--title', f'🌙 {self.name}', '--provider', 'claudeAgent',
                    '--model', self.cfg['model'], '--option', f'effort={self.cfg["effort"]}', stdin=prompt)
             st['thread'] = st['sid'] = r['threadId']
