@@ -4,7 +4,8 @@
 #   under WARN_GB free  -> notification (at most every 30 min)
 #   under PAUSE_GB free -> pauses (SIGSTOP, not kill) Blender, Godot and Unreal so nothing can fill the last bit
 #   back over RESUME_GB -> resumes whatever it paused
-# Manual:  disk-guard.sh status   |   disk-guard.sh resume   (un-pause everything now)
+#   once a week -> cleans junk (render leftovers, stale Chrome copies, npm/brew/uv caches)
+# Manual:  disk-guard.sh status   |   disk-guard.sh resume   (un-pause everything now)   |   disk-guard.sh clean
 # Log: ~/Library/Logs/disk-guard.log
 
 WARN_GB=40
@@ -27,10 +28,30 @@ resume_all() {
   : > "$STATE/paused"
 }
 
+# Weekly junk clean (added 2026-12-21): render leftovers older than a day, stale Chrome
+# code-sign copies, and the npm/brew/uv download caches. Never while a render is running.
+weekly_clean() {
+  pgrep -f "remotion|ffmpeg" >/dev/null && { log "weekly clean skipped: render running"; return; }
+  local T X before=$free_gb
+  T=$(getconf DARWIN_USER_TEMP_DIR); X="${T%/T/}/X"
+  find "$T" -maxdepth 1 -name 'remotion-*' -mtime +1 -exec rm -rf {} + 2>/dev/null
+  find "$X/com.google.Chrome.code_sign_clone" -mindepth 1 -maxdepth 1 -type d -mtime +1 -exec rm -rf {} + 2>/dev/null
+  /usr/local/bin/npm cache clean --force >/dev/null 2>&1
+  /opt/homebrew/bin/brew cleanup -s >/dev/null 2>&1
+  /opt/homebrew/bin/uv cache clean >/dev/null 2>&1
+  date +%s > "$STATE/last-clean"
+  free_gb=$(df -g /System/Volumes/Data | awk 'NR==2{print $4}')
+  log "weekly clean done (was ${before}GB)"
+}
+
 case "$1" in
-  status) echo "free: ${free_gb} GB (warn <${WARN_GB}, pause <${PAUSE_GB})"; echo "paused pids: $(cat "$STATE/paused" 2>/dev/null)"; tail -5 "$LOG" 2>/dev/null; exit ;;
+  status) echo "free: ${free_gb} GB (warn <${WARN_GB}, pause <${PAUSE_GB})"; echo "paused pids: $(cat "$STATE/paused" 2>/dev/null)"; echo "last weekly clean: $(date -r "$(cat "$STATE/last-clean" 2>/dev/null || echo 0)" '+%F %T')"; tail -5 "$LOG" 2>/dev/null; exit ;;
   resume) resume_all; exit ;;
+  clean)  weekly_clean; exit ;;
 esac
+
+last_clean=$(cat "$STATE/last-clean" 2>/dev/null || echo 0)
+(( $(date +%s) - last_clean > 604800 )) && weekly_clean
 
 if (( free_gb < PAUSE_GB )); then
   pids=$(pgrep "^($HEAVY)")   # process names only, so a shell command that mentions "Godot" is never paused
