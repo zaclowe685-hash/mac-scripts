@@ -21,6 +21,8 @@ if [[ "$PWD" == $HOME/san-andreas* ]]; then
 fi
 
 if [[ "$PWD" != $HOME/peninsula* ]]; then
+  # background runs join the Mac's one queue (22 Dec 2026, ~/scripts/heavy); a Blender window Zac opens never waits
+  [[ " $* " == *" -b "* || " $* " == *" --background "* ]] && exec ~/scripts/heavy run --kind blender --key "$(basename $PWD)" -- "$REAL" "$@"
   exec "$REAL" "$@"
 fi
 

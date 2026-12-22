@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Tests for heavy. Uses its own folder, never the real queue. About 40 s, under 2 GB.   heavy-test"""
+import importlib.machinery, importlib.util, os, signal, subprocess, sys, tempfile, time
+D = tempfile.mkdtemp(); os.environ['HEAVY_DIR'] = D; H = os.path.dirname(os.path.realpath(__file__)) + '/heavy'
+l = importlib.machinery.SourceFileLoader('heavy', H); s = importlib.util.spec_from_loader('heavy', l); h = importlib.util.module_from_spec(s); l.exec_module(h)
+bad = 0
+def check(what, ok, more=''):
+    global bad; bad += not ok; print('PASS' if ok else 'FAIL', what, more)
+NOW = 1e6
+def t(kind, state='wait', need=None, now=0., ago=0, quick=None, id=None):
+    t.n += 1; return dict(id=id or f'{t.n:03d}', pid=1, kids=[], kind=kind, key=f'{kind}{t.n}', quick=kind in h.QUICK if quick is None else quick, restart=kind == 'blender', state=state, t0=NOW - ago, beat=NOW, start=NOW, now=now, peak=now, need=need or h.DEFAULT[kind])
+t.n = 0
+def go(me, T, free, zac=False): return h.decide(me, [*T, me], free, zac, NOW) is None
+R = lambda k, need, now=None: t(k, 'run', need, need if now is None else now)
+h.QUICK_SEEN[0] = 0
+check('a film scene starts on an empty Mac', go(t('blender'), [], 19))
+check('two film scenes run together', go(t('blender', need=5.5), [R('blender', 5.5)], 13.5))
+check('a third waits', not go(t('blender', need=1), [R('blender', 1), R('blender', 1)], 17))
+check('a job that has not grown yet still counts', not go(t('blender', need=7), [R('blender', 12, 0)], 19))
+check('picture beside two film scenes', go(t('small'), [R('blender', 5.5), R('blender', 5.5)], 8))
+h.QUICK_SEEN[0] = NOW - 60
+check('second film scene leaves space for a picture', not go(t('blender', need=5.5), [R('blender', 5.5)], 10) and go(t('blender', need=5.5), [R('blender', 5.5)], 13))
+check('nothing beside the full world, however free the Mac looks', not go(t('blender', need=3.9), [R('world', 19.8)], 18))
+check('the full world never beside a picture', not go(t('world', need=3), [R('small', 3)], 19))
+check('the full world runs alone although it is bigger than the space', go(t('world'), [], 18))
+W = t('world', ago=700); w2 = t('world', ago=60)
+check('pictures pass a new waiting world', go(t('small'), [R('blender', 6), w2], 13))
+check('film does not pass a world that waited 10 min', not go(t('blender', need=5), [R('blender', 6), W], 13))
+check('pictures pass it while the film is in its way', go(t('small'), [R('blender', 6), W], 13))
+check('but not once only pictures are in its way', not go(t('small'), [R('small', 3), W], 16))
+check('nothing starts while Zac plays', not go(t('small'), [], 20, True))
+check('quick before long', not go(t('blender', ago=50), [t('small')], 19))
+z = t('small'); z['beat'] = NOW - 60
+check('a frozen waiting job blocks nobody', go(t('blender'), [z], 19))
+
+# real programs, small numbers
+hog = lambda mb, sec: [sys.executable, '-c', f'import time;b=bytearray(b"x")*({mb}*1000000);time.sleep({sec})']
+def start(*a, mb=300, sec=3): return subprocess.Popen([H, 'run', *a, '--', *hog(mb, sec)], stderr=subprocess.PIPE, text=True)
+p = start('--kind', 'other', '--key', 'a', mb=700, sec=5); time.sleep(4); st = subprocess.run([H, 'status'], capture_output=True, text=True).stdout; p.wait()
+check('measures the real size', ' 0.7 GB' in st, st.splitlines()[1].strip() if len(st.splitlines()) > 1 else st)
+check('learns it for next time', h.read(D + '/peaks.json', {}).get('other a') == [.7], str(h.read(D + '/peaks.json', {})))
+t0 = time.time(); q = [start('--kind', 'small', '--key', f'q{i}', '--gb', '.4', mb=100, sec=3) for i in range(4)]; [x.wait() for x in q]; e = time.time() - t0
+check('four pictures go two at a time', 6 <= e < 12, f'{e:.0f}s')
+p = start('--kind', 'blender', '--key', 'k', '--gb', '1', sec=30); time.sleep(3); p.send_signal(signal.SIGKILL); time.sleep(3)
+with h.locked(): T = h.tickets()
+check('killed launcher: its program still counts', len(T) == 1 and T[0]['now'] > .2, str([(x['key'], x['now']) for x in T]))
+for x in T:
+    for c in x['kids']: os.kill(c, 9)
+time.sleep(.5)
+with h.locked(): T = h.tickets()
+check('and is forgotten once that ends', not T)
+p = start('--kind', 'blender', '--key', 'r', '--gb', '1', '--restart', sec=4); time.sleep(2.5)
+with h.locked(): h.stop(h.tickets()[0], 'test')
+code = p.wait(); err = p.stderr.read(); check('a stopped job runs again and finishes', code == 0 and 'queues again' in err, f'exit {code}')
+p = subprocess.Popen(['/bin/zsh', '-c', f'{H} take --kind small --key s --pid $$ && sleep 1'], stderr=subprocess.PIPE); check('shell scripts can take a turn', p.wait() == 0)
+p = subprocess.Popen(['/bin/zsh', '-c', f'{H} take --kind headless --key z --pid $$; {sys.executable} -c "b=bytearray(b\'x\')*600000000;import time;time.sleep(4)"; true'], stderr=subprocess.PIPE); p.wait(); time.sleep(2.5)
+check('and their size is learned too', h.read(D + '/peaks.json', {}).get('headless z') == [.6], str(h.read(D + '/peaks.json', {}).get('headless z')))
+p = subprocess.run([H, 'run', '--kind', 'other', '--', '/bin/sh', '-c', 'exit 7'], capture_output=True); check('passes the exit code on', p.returncode == 7, str(p.returncode))
+print('ALL PASS' if not bad else f'{bad} FAILED'); sys.exit(bool(bad))
