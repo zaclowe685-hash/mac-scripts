@@ -26,7 +26,7 @@ DEFAULT = {'small': 3.5, 'headless': 5.0, 'world': 17.0, 'blender': 7.0, 'ai': 1
 MOST = {'small': 2, 'headless': 2, 'world': 1, 'blender': 2, 'ai': 1, 'other': 4}                    # at once (measured: 3 small pictures at once are slower than 2)
 CLASH = {('world', 'small'), ('world', 'headless'), ('world', 'ai')}         # never together (graphics hang, CREED spec section 0)
 QUICK = {'small', 'headless'}
-AGE = {'world': 600, 'ai': 600}                                              # seconds before a waiting job goes next (others 180); the film has priority over these two
+AGE = 180                                                                    # seconds before a waiting long job goes next: the same for every project (Zac, 23 Dec: "no film priority")
 GODOT = 'Godot_mono.app/Contents/MacOS/Godot'
 
 libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
@@ -90,7 +90,7 @@ def blocked(w, T, free, now):
 QUICK_SEEN = [0.]
 def decide(me, T, free, zac, now):
     if zac: return 'Zac is playing'
-    old = lambda t: not t['quick'] and now - t['t0'] > AGE.get(t['kind'], 180)
+    old = lambda t: not t['quick'] and now - t['t0'] > AGE
     queue = sorted((t for t in T if t['state'] == 'wait' and (t is me or now - t['beat'] < 8)), key=lambda t: (0 if old(t) else 1 if t['quick'] else 2, t['t0'], t['id']))
     for w in queue:
         why = blocked(w, T, free, now)
