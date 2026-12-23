@@ -27,7 +27,7 @@ if part in ('all', 'rules'):
     check('nothing starts while Zac plays', not go(t('small'), [], 20, True))
     z = t('blender', need=16, ago=9000); z['beat'] = NOW - 60
     check('a frozen waiting job blocks nobody', go(t('blender'), [z]))
-    h.DISK[0] = 15.8; check('nearly no disk: nothing new beside a running job, but the Mac never stands still', not go(t('small', need=1), [R('blender', 5)]) and go(t('small', need=1), [])); h.DISK[0] = 99.
+    h.DISK[0] = h.KEEP - 1.2; check('nearly no disk: nothing new beside a running job, but the Mac never stands still', not go(t('small', need=1), [R('blender', 5)]) and go(t('small', need=1), [])); h.DISK[0] = 99.
     # ---- sizes
     S = {'small creed small 1600x900 test/bay': [[9.7, 90], [9.2, 70]], 'small creed small 1600x900 test/inl': [[11.8, 110]], 'blender film worlds/s12/scene.py qall': [[10.4, 200]], 'blender film worlds/s14/scene.py peek': [[4.2, 15]]}
     check('a new place counts like its neighbours, not 3.5', h.guess('small creed small 1600x900 test/new', 'small', None, S)[0] >= 11.8)
@@ -80,7 +80,7 @@ if part in ('all', 'rules'):
     check('and it is used again when he is gone', go(t('blender', need=9), [R('blender', 7)]))
     h.ROOMY = 40; h.DISK[0] = 60; two = lambda: go(t('blender', need=9.5), [R('blender', 9)], 26); a = two(); h.ZAC[0] = True; b = two(); h.ZAC[0] = False; h.DISK[0] = 25; c = two(); h.DISK[0] = 99.; h.ROOMY = 1e9
     check('a little spill only while he is away and the disk has room', a and not b and not c, str((a, b, c)))
-    h.DISK[0] = 16.5; B = t('world', need=22, ago=h.LIMIT + 60); check('at the 17 GB disk cap a job that must spill waits, and does not hold up the ones that fit', not go(B, []) and go(t('small', need=5), [B])); h.DISK[0] = 99.
+    h.DISK[0] = h.KEEP - .5; B = t('world', need=22, ago=h.LIMIT + 60); check(f'at the {h.KEEP} GB disk cap a job that must spill waits, and does not hold up the ones that fit', not go(B, []) and go(t('small', need=5), [B])); h.DISK[0] = 99.
     # ---- a job that starts a bigger one: the parent only waits, so neither blocks the other
     P = R('tool', 1.8, .2, id='p1'); P2 = R('other', 3, .2, id='p2'); c = t('world', need=18); c['in'] = 'p1'; c2 = t('world', need=18); c2['in'] = 'p2'
     check('a big job started by a small one is not blocked by its own parent', go(c, [P]) and not go(t('world', need=18), [P]))
@@ -185,7 +185,7 @@ if part in ('all', 'real'):                                                  # r
         p = subprocess.run([H, 'run', '--kind', 'world', '--key', 'outer', '--gb', '60', '--', '/bin/zsh', '-c', f'{H} run --kind small --key inner --gb 9 -- /bin/sh -c "echo in; exit 4"; a=$?; {H} take --kind small --key t --gb 9 --pid $$; echo took; exit $a'], capture_output=True, text=True, env=e, timeout=60)
         check('a job inside a job goes along with its turn', p.returncode == 4 and p.stdout.split() == ['in', 'took'] and p.stderr.count('going along') == 2, p.stderr[-160:].replace(chr(10), ' ') if p.returncode != 4 else '')
     def g14():
-        d, e = env(HEAVY_DISK='15'); a = start(e, '--kind', 'other', '--key', 'd1', '--gb', '.3', mb=50, sec=6); until(lambda: any(x['state'] == 'run' for x in T(d))); b = start(e, '--kind', 'other', '--key', 'd2', '--gb', '.3', mb=50, sec=1); time.sleep(2.5); s = st(e)
+        d, e = env(HEAVY_DISK=str(h.KEEP - 2)); a = start(e, '--kind', 'other', '--key', 'd1', '--gb', '.3', mb=50, sec=6); until(lambda: any(x['state'] == 'run' for x in T(d))); b = start(e, '--kind', 'other', '--key', 'd2', '--gb', '.3', mb=50, sec=1); time.sleep(2.5); s = st(e)
         check('full disk: the second waits, then still gets its turn', 'of disk left' in s and a.wait(30) == 0 and b.wait(30) == 0, s if 'of disk left' not in s else '')
     def g15():
         d, e = env(); t0 = time.time(); q = [start(e, '--kind', 'tool', '--key', f'creed eye{i}', mb=60, sec=2) for i in range(6)]; time.sleep(2); s = st(e); c = [x.wait(60) for x in q]

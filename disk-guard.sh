@@ -9,8 +9,9 @@
 # Log: ~/Library/Logs/disk-guard.log
 
 WARN_GB=40
-PAUSE_GB=10   # (23 Dec 2026: 15 -> 10. Zac's cap is 17 GB: the queue lets nothing spill below that; freezing is the last resort, a frozen program keeps its memory)
-RESUME_GB=14
+CAP_GB=10     # Zac's hard cap (23 Dec 2026): the queue lets nothing spill below this. Only for the message here; the real one is KEEP in ~/scripts/heavy
+PAUSE_GB=7    # (Zac, 23 Dec 2026: 15 -> 7. Freezing is the last resort, a frozen program keeps its memory)
+RESUME_GB=10
 HEAVY='Blender|Godot|UnrealEditor|ShaderCompileWorker'
 STATE="$HOME/Library/Application Support/disk-guard"
 LOG="$HOME/Library/Logs/disk-guard.log"
@@ -72,6 +73,6 @@ if (( free_gb < WARN_GB )); then
   if (( $(date +%s) - last > 1800 )); then
     date +%s > "$STATE/last-warn"
     log "warning"
-    (( free_gb >= PAUSE_GB )) && notify "Disk getting full" "${free_gb} GB free. Under 17 GB big jobs wait, under ${PAUSE_GB} GB renders freeze."
+    (( free_gb >= PAUSE_GB )) && notify "Disk getting full" "${free_gb} GB free. Under ${CAP_GB} GB big jobs wait, under ${PAUSE_GB} GB renders freeze."
   fi
 fi

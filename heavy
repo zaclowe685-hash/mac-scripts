@@ -34,7 +34,7 @@ def sysctl(name, buf):
 DIR = os.environ.get('HEAVY_DIR', os.path.expanduser('~/.heavy')) + '/'
 m = sysctl(b'hw.memsize', ctypes.c_uint64()); TOTAL = m.value / 1e9 if m else 25.8   # GB as programs are measured (a "24 GB" Mac is 25.8 of these)
 HERE = 180; EXTRA = 2.0; ZAC = [False]                                       # seconds since his last key or mouse move; GB more kept free while he is at the Mac
-KEEP = 17                                                                    # Zac's hard cap (23 Dec): with less than this many GB of disk left, nothing may spill
+KEEP = 10                                                                    # Zac's hard cap (23 Dec: first 17, then 10): with less than this many GB of disk left, nothing may spill
 SPILL = 0.0; ROOMY = 30                                                      # while he is away and the disk has ROOMY GB free, no gap is kept: a little spill (replayed: at most 9 GB on the disk at once, 5 % sooner done). Booking 2 GB too many put 14 GB there, over the brake
 BRAKE = 12.0                                                                 # never more than this many GB of swap on the disk (30 - 12 is still above the cap)
 MARGIN = 3.0                                                                # GB always left free (replayed 23 Dec: 3 spills a quarter less than 2 in the same time; 4 and 5 are only slower)
@@ -58,7 +58,7 @@ def alive(pid): return libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), ctypes.byre
 def log(*a):
     try: print(time.strftime('%a %H:%M:%S'), *a, file=open(DIR + 'log', 'a'))
     except OSError: pass                                                     # full disk
-DISK = [99.]; DISK_LOW = KEEP                                                # GB free on the disk. disk-guard freezes renders at 10; a frozen one keeps its memory, that goes to swap, and swap fills the same disk (23 Dec: 4 -> 8 GB)
+DISK = [99.]; DISK_LOW = KEEP                                                # GB free on the disk. disk-guard freezes renders at 7; a frozen one keeps its memory, that goes to swap, and swap fills the same disk (23 Dec: 4 -> 8 GB)
 def disk():
     try: return float(os.environ.get('HEAVY_DISK') or 0) or shutil.disk_usage('/System/Volumes/Data').free / 2 ** 30
     except OSError: return 99.

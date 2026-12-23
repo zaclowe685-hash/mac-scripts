@@ -1051,7 +1051,7 @@ def cmd_start(args):
     # 23 Dec 2026: the disk fell to 7-15 GB at night, renders were frozen 8 times, and frozen memory went to swap on the same disk
     free = shutil.disk_usage('/System/Volumes/Data').free / 2 ** 30
     if free < 40:
-        warnings.append(f'only {free:.0f} GB of disk free. Under 17 GB (Zac\'s cap) big jobs wait and the rest go one at a time, under 10 GB renders are '
+        warnings.append(f'only {free:.0f} GB of disk free. Under 10 GB (Zac\'s cap) big jobs wait and the rest go one at a time, under 7 GB renders are '
                         'frozen: free up space first (40 GB or more before a big night), and tell Zac')
     spawn_supervisor(name)
     time.sleep(1.5)
