@@ -291,7 +291,7 @@ def keeper():
             run = [t for t in T if t['state'] == 'run']
             for t in run:
                 own = {x for c in T if c.get('in') == t['id'] for x in (c['pid'], *c['kids'], *under(c['pid'], kids))}   # (what a job inside this one uses is on that one's ticket)
-                t['kids'] = sorted({*([t['pid']] if t['kind'] == 'tool' else []), *under(t['pid'], kids), *(p for p in t['kids'] if alive(p) and p in {x for v in kids.values() for x in v})} - own); t['now'] = round(sum(map(size, t['kids'])), 2)
+                t['kids'] = sorted({*([t['pid']] if t['kind'] in ('tool', 'ai') else []), *under(t['pid'], kids), *(p for p in t['kids'] if alive(p) and p in {x for v in kids.values() for x in v})} - own); t['now'] = round(sum(map(size, t['kids'])), 2)
                 t['peak'] = max(t['peak'], t['now']); t['need'] = grown(t, now); ice = any(map(frozen, t['kids']))
                 if ice and not t.get('frozen'): log('FROZEN', t['key'], 'is paused by something (disk-guard?), it keeps its memory until it goes on')
                 t['frozen'] = ice; save(t)

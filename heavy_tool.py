@@ -6,6 +6,7 @@ to the disk. A line in each script doesn't work, because sessions write new scri
 
   first run   the script just runs, and what it used is written down when it ends (~/.heavy/tools.json), if that was BIG or more
   after that  a script known to be BIG takes a turn in the small tools' lane before it loads anything; the turn ends when the script ends
+  always      the picture model (mflux), as an "ai" job
   never       for anything small, for a script that already runs inside a turn, or when the queue is broken: then it simply starts
 HEAVY_TURN=1 in front of a command skips it."""
 BIG = .8                                                                     # GB
@@ -17,7 +18,8 @@ def main():
     while a and a[0].startswith('-'):                                        # python's own options, up to the script's name
         if a[0] in ('-c', '-m') or a[0].startswith('-c'): return
         a = a[2:] if a[0] in ('-X', '-W') else a[1:]
-    if not a or not a[0].endswith('.py') or not os.path.isdir(d): return
+    ai = bool(a) and 'mflux-generate' in os.path.basename(a[0])                # the picture model (CREED's concept pictures): about 10 GB, always asks
+    if not a or not (ai or a[0].endswith('.py')) or not os.path.isdir(d): return
     path = os.path.realpath(a[0]); home = os.path.expanduser('~') + '/'; p = path.replace(home, '').split('/')
     if path == os.path.realpath(home + 'scripts/heavy_tool.py'): return
     key = f'{p[0] if path.startswith(home) else "tmp"} {"/".join(p[-2:])}'   # "dad-60-film s08/finish.py"
@@ -25,10 +27,10 @@ def main():
     f = d + '/tools.json'
     try: known = json.load(open(f)).get(key)
     except Exception: known = None
-    if known and max(known) >= BIG:
+    if ai or known and max(known) >= BIG:
         import subprocess
         os.environ['HEAVY_TURN'] = '1'                                       # its own helpers go along with it
-        subprocess.run([os.environ.get('HEAVY') or home + 'scripts/heavy', 'take', '--kind', 'tool', '--key', key, '--gb', str(max(known)), '--pid', str(os.getpid())], stdin=subprocess.DEVNULL)
+        subprocess.run([os.environ.get('HEAVY') or home + 'scripts/heavy', 'take', '--kind', 'ai' if ai else 'tool', '--key', key, *(['--gb', str(max(known))] if known else []), '--pid', str(os.getpid())], stdin=subprocess.DEVNULL)
     me = os.getpid()
     def note():
         import fcntl, resource
