@@ -32,9 +32,9 @@ def sysctl(name, buf):
     n = ctypes.c_size_t(ctypes.sizeof(buf)); return buf if libc.sysctlbyname(name, ctypes.byref(buf), ctypes.byref(n), None, 0) == 0 else None
 DIR = os.environ.get('HEAVY_DIR', os.path.expanduser('~/.heavy')) + '/'
 m = sysctl(b'hw.memsize', ctypes.c_uint64()); TOTAL = m.value / 1e9 if m else 25.8   # GB as programs are measured (a "24 GB" Mac is 25.8 of these)
-HERE = 180; EXTRA = 2.5; ZAC = [False]                                       # seconds since his last key or mouse move; GB more kept free while he is at the Mac
+HERE = 180; EXTRA = 2.0; ZAC = [False]                                       # seconds since his last key or mouse move; GB more kept free while he is at the Mac
 BRAKE = 6.0                                                                  # GB of new swap in 10 minutes (23 Dec: 140 GB in one night)
-MARGIN = 2.0                                                                # GB always left free
+MARGIN = 3.0                                                                # GB always left free (replayed 23 Dec: 3 spills a quarter less than 2 in the same time; 4 and 5 are only slower)
 EASE = 300
 LIMIT = 300                                                                 # seconds first in line before a job is held (from the 23 Dec replay)
 DEFAULT = {'small': 3.5, 'headless': 5.0, 'world': 17.0, 'blender': 7.0, 'ai': 10.0, 'other': 4.0, 'tool': 1.8}   # GB until anything like it was measured
@@ -347,7 +347,8 @@ def take(a, pid, t0=None, stops=0, parent=None):
             log('start', t['key'], f'needs {t["need"]:.1f} GB, waited {now - t["t0"]:.0f}s, {level()}% free'); return t
         if told is None or now - told > 60:
             f = forecast(T, now); n = sum(x < f.get(t['id'], 1e9) for x in f.values()) + 1; say = f'about {f[t["id"]] / 60:.0f} min' if t['id'] in f else 'no time known'
-            print(f'[heavy] waiting: {why} (number {n} in line, {say})', file=sys.stderr, flush=True); told = now
+            tip = '' if told or f.get(t['id'], 999) < 90 else '. Run this in the background and work on something else: a command that times out loses its place'
+            print(f'[heavy] waiting: {why} (number {n} in line, {say}){tip}', file=sys.stderr, flush=True); told = now
         time.sleep(1)
 def done(t):
     with locked(): t = read(f'{DIR}tickets/{t["id"]}.json', t); finish(t); return t

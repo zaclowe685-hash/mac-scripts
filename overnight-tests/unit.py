@@ -3,10 +3,14 @@
 import json, os, sys, tempfile
 from datetime import datetime
 from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
 os.environ.setdefault('OVERNIGHT_HOME', tempfile.mkdtemp(prefix='overnight-unit.'))  # never touch the real jobs
-on = SourceFileLoader('overnight', str(Path(__file__).resolve().parent.parent / 'overnight')).load_module()
+loader = SourceFileLoader('overnight', str(Path(__file__).resolve().parent.parent / 'overnight'))
+on = module_from_spec(spec_from_loader('overnight', loader))  # (load_module() is gone since Python 3.15)
+sys.modules['overnight'] = on
+loader.exec_module(on)
 fails = 0
 
 
@@ -129,5 +133,5 @@ check('hook: general-purpose overnight is refused', hook('general-purpose', home
 check('hook: sonnet-helper forced onto Opus overnight is refused',
       hook('sonnet-helper', home / 'taskify', True, 'opus') == 'deny')
 check('hook: daytime general-purpose still asks Zac', hook('general-purpose', home / 'taskify', False) == 'ask')
-check('hook: daytime game helper still asks Zac', hook('haiku-scout', home / 'peninsula', False) == 'ask')
+check('hook: a read-only helper in a game runs without asking (his 12 Dec rule)', hook('haiku-scout', home / 'creed', False) == 'allow')
 sys.exit(1 if fails else 0)

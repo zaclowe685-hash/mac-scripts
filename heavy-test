@@ -7,7 +7,7 @@ l = importlib.machinery.SourceFileLoader('heavy', H); s = importlib.util.spec_fr
 bad = 0; part = sys.argv[1] if len(sys.argv) > 1 else 'all'; only = sys.argv[2:]
 def check(what, ok, more=''):
     global bad; bad += not ok; print('PASS' if ok else 'FAIL', what, more, flush=True)
-NOW = 1e6; h.TOTAL = 25.8; h.BASE[0] = 7.                                    # 16.8 GB to give out
+NOW = 1e6; h.TOTAL = 25.8; h.BASE[0] = 7.; h.MARGIN = 2.                     # 16.8 GB to give out (fixed here, so the sums below stay true when the real gap changes)
 def t(kind, state='wait', need=None, now=0., ago=0, id=None, who=None, start=None, secs=60, key=None):
     t.n += 1; return dict(id=id or f'{t.n:03d}', pid=1, kids=[], kind=kind, key=key or f'{kind}{t.n}', who=who or f's{t.n}', restart=kind == 'blender', state=state, t0=NOW - ago, beat=NOW, start=NOW - 30 if start is None else start, now=now, peak=now, need=need or h.DEFAULT[kind], secs=secs, held=0, why='')
 t.n = 0

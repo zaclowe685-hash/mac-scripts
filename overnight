@@ -13,7 +13,7 @@ Survives: the Claude app or T3 Code quitting, this script crashing, a reboot
 (a launchd agent, com.zac.overnight, revives unfinished jobs every 2 minutes).
 
     overnight start <project-folder> <brief.md> [--name N] [--until 05:30 | --hours 8]
-                    [--effort high] [--model claude-opus-5-5]
+                    [--effort high] [--model claude-opus-5-6]
     overnight status [name]        what every job is doing right now
     overnight log <name>           its timeline
     overnight stop <name>          stop it (Claude is stopped too)
@@ -976,7 +976,7 @@ def cmd_start(args):
     ap.add_argument('--hours', type=float)
     ap.add_argument('--seconds', type=float, help=argparse.SUPPRESS)  # tests
     ap.add_argument('--effort', default='high', choices=['low', 'medium', 'high', 'xhigh', 'max'])
-    ap.add_argument('--model', default='claude-opus-5-5')
+    ap.add_argument('--model', default='claude-opus-5-6')
     ap.add_argument('--battery', action='store_true', help='start even on battery (normally refused)')
     ap.add_argument('--hidden', action='store_true',
                     help='old way: a headless claude -p nobody can see, instead of a visible T3 Code thread')
@@ -1048,6 +1048,11 @@ def cmd_start(args):
     if len(others) >= 2:
         warnings.append(f'{len(others) + 1} jobs now running at once ({", ".join(others)} and this one). They share ONE '
                         'usage limit: more than ~3 together tends to burn it in an hour or two, then they all wait')
+    # 23 Dec 2026: the disk fell to 7-15 GB at night, renders were frozen 8 times, and frozen memory went to swap on the same disk
+    free = shutil.disk_usage('/System/Volumes/Data').free / 2 ** 30
+    if free < 40:
+        warnings.append(f'only {free:.0f} GB of disk free. Under 16 GB the memory queue starts nothing beside a running job, under 10 GB renders are '
+                        'frozen: free up space first (40 GB or more before a big night), and tell Zac')
     spawn_supervisor(name)
     time.sleep(1.5)
     print(f'overnight job "{name}" started — stops at {until:%a %H:%M}.')

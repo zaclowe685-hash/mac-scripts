@@ -13,7 +13,8 @@ BIG = .8                                                                     # G
 
 def main():
     import os, sys
-    if os.environ.get('HEAVY_TURN') or not hasattr(sys, 'orig_argv'): return
+    if os.environ.get('HEAVY_TURN') or not hasattr(sys, 'orig_argv') or hasattr(sys, '_heavy_tool'): return   # (some setups read the .pth twice)
+    sys._heavy_tool = True
     d = os.environ.get('HEAVY_DIR') or os.path.expanduser('~/.heavy'); a = sys.orig_argv[1:]
     while a and a[0].startswith('-'):                                        # python's own options, up to the script's name
         if a[0] in ('-c', '-m') or a[0].startswith('-c'): return
