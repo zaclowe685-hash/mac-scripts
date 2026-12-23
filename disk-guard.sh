@@ -9,7 +9,7 @@
 # Log: ~/Library/Logs/disk-guard.log
 
 WARN_GB=40
-PAUSE_GB=10   # (23 Dec 2026: 15 -> 10. The queue already stops starting things at 16.5 GB and stops a render at 15.8; freezing is the last resort, a frozen program keeps its memory)
+PAUSE_GB=10   # (23 Dec 2026: 15 -> 10. Zac's cap is 17 GB: the queue lets nothing spill below that; freezing is the last resort, a frozen program keeps its memory)
 RESUME_GB=14
 HEAVY='Blender|Godot|UnrealEditor|ShaderCompileWorker'
 STATE="$HOME/Library/Application Support/disk-guard"
@@ -72,6 +72,6 @@ if (( free_gb < WARN_GB )); then
   if (( $(date +%s) - last > 1800 )); then
     date +%s > "$STATE/last-warn"
     log "warning"
-    (( free_gb >= PAUSE_GB )) && notify "Disk getting full" "${free_gb} GB free. Heavy jobs pause at ${PAUSE_GB} GB."
+    (( free_gb >= PAUSE_GB )) && notify "Disk getting full" "${free_gb} GB free. Under 17 GB big jobs wait, under ${PAUSE_GB} GB renders freeze."
   fi
 fi

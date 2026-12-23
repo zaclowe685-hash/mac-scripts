@@ -20,7 +20,8 @@ How it decides
            cores don't make the screen late, macOS puts his apps first; running out of memory does. A lower priority only cost two thirds of the work.)
   guard    if memory still runs out or swap starts growing, the newest --restart job stops, gives its memory back and queues again.
   killed   ask again with the same --pid and --key and you keep your place.
-  brake    if swap still grows by BRAKE GB in 10 minutes, the biggest job stops, restartable or not, and its session is told why.
+  spill    a little is fine while Zac is away and the disk has ROOMY GB free (SPILL); otherwise MARGIN GB stay free.
+  brake    past BRAKE GB of swap, or under KEEP GB of disk (Zac's hard cap), and still growing: the biggest job stops, a restartable one first, and its session is told why.
   inside   a job started by a running job goes along with it if it is no bigger; a bigger one asks for itself, and its parent (which only waits) stops counting.
   strays   a program whose turn-taker died and that started anyway is counted as running.
 If this file breaks, callers must carry on without it (godot.sh does). State: ~/.heavy (log, sizes.json, share.json, tickets/). Used by
@@ -33,7 +34,9 @@ def sysctl(name, buf):
 DIR = os.environ.get('HEAVY_DIR', os.path.expanduser('~/.heavy')) + '/'
 m = sysctl(b'hw.memsize', ctypes.c_uint64()); TOTAL = m.value / 1e9 if m else 25.8   # GB as programs are measured (a "24 GB" Mac is 25.8 of these)
 HERE = 180; EXTRA = 2.0; ZAC = [False]                                       # seconds since his last key or mouse move; GB more kept free while he is at the Mac
-BRAKE = 6.0                                                                  # GB of new swap in 10 minutes (23 Dec: 140 GB in one night)
+KEEP = 17                                                                    # Zac's hard cap (23 Dec): with less than this many GB of disk left, nothing may spill
+SPILL = 0.0; ROOMY = 30                                                      # while he is away and the disk has ROOMY GB free, no gap is kept: a little spill (replayed: at most 9 GB on the disk at once, 5 % sooner done). Booking 2 GB too many put 14 GB there, over the brake
+BRAKE = 12.0                                                                 # never more than this many GB of swap on the disk (30 - 12 is still above the cap)
 MARGIN = 3.0                                                                # GB always left free (replayed 23 Dec: 3 spills a quarter less than 2 in the same time; 4 and 5 are only slower)
 EASE = 300
 LIMIT = 300                                                                 # seconds first in line before a job is held (from the 23 Dec replay)
@@ -55,7 +58,7 @@ def alive(pid): return libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), ctypes.byre
 def log(*a):
     try: print(time.strftime('%a %H:%M:%S'), *a, file=open(DIR + 'log', 'a'))
     except OSError: pass                                                     # full disk
-DISK = [99.]; DISK_LOW = 16.5                                                # GB free on the disk. disk-guard freezes renders at 15; a frozen one keeps its memory, that goes to swap, and swap fills the same disk (23 Dec: 4 -> 8 GB)
+DISK = [99.]; DISK_LOW = KEEP                                                # GB free on the disk. disk-guard freezes renders at 10; a frozen one keeps its memory, that goes to swap, and swap fills the same disk (23 Dec: 4 -> 8 GB)
 def disk():
     try: return float(os.environ.get('HEAVY_DISK') or 0) or shutil.disk_usage('/System/Volumes/Data').free / 2 ** 30
     except OSError: return 99.
@@ -141,11 +144,14 @@ def grown(t, now):
 
 # ---- the decision (no side effects, so heavy-test can try any situation)
 BASE = [7.]                                                                  # GB the rest of the Mac holds on to (keeper measures it)
-def margin(): return MARGIN + (EXTRA if ZAC[0] else 0)
+def spill_ok(): return not ZAC[0] and DISK[0] >= ROOMY                      # Zac, 23 Dec: "there can be spill as long as it's dealt with so that it doesn't fill up the whole disk"
+def margin(): return SPILL if spill_ok() else MARGIN + (EXTRA if ZAC[0] else 0)
+def bonus(): return 0 if spill_ok() else MARGIN / 2                        # what a held job may take of the gap (nothing when a little spill is already booked)
 def most(): return TOTAL - BASE[0] - margin()
 # Small tools (Python that checks buildings, finishes film frames: 750 of them tonight, 1-4 GB, 15 s each) have a lane of their own. An ordinary ticket for each
 # made 200 of them wait an hour in the replay; none at all wrote 100 GB to disk. They share LANE GB, and while any are about, big jobs leave RESERVE alone.
 LANE = 8.0; RESERVE = 5.0
+def lane(): return LANE + (2 if spill_ok() else 0)
 def tool(t): return t['kind'] == 'tool' and t['need'] <= LANE               # (a tool bigger than the lane is an ordinary job)
 NOW = [0.]
 def takes(t): return t['now'] * 1.1 if NOW[0] - t['start'] > 8 else t['need']   # a running tool counts at what it really uses (on average half its peak), a fresh one at its guess
@@ -158,16 +164,18 @@ def room(T, free, me=None):
     run = [t for t in T if t['state'] == 'run']
     return min(free - sum(max(0, t['need'] - t['now']) for t in run) - margin(), most() - booked(T, me))
 def clash(a, b): return (a['kind'], b['kind']) in CLASH or (b['kind'], a['kind']) in CLASH
+def full(w): return DISK[0] < KEEP and w['need'] > TOTAL - BASE[0] - 1        # too big to run without spilling (the Mac spills from about 1 GB below its size), and the disk is at Zac's cap
 def blocked(w, T, free):
     """None if w fits right now, else why not"""
     run = [t for t in T if t['state'] == 'run']; same = sum(t['kind'] == w['kind'] for t in run)
-    if tool(w): n = sum(takes(t) for t in run if tool(t)); return f'the lane for small tools is full ({n:.1f} of {LANE:.0f} GB)' if n and n + w['need'] > LANE else None
+    if full(w): return f'only {DISK[0]:.0f} GB of disk left (the cap is {KEEP}) and this job is too big to run without spilling: free up disk space or make it smaller'
+    if tool(w): n = sum(takes(t) for t in run if tool(t)); return f'the lane for small tools is full ({n:.1f} of {lane():.0f} GB)' if n and n + w['need'] > lane() else None
     if same >= MOST[w['kind']]: return f'{same} {w["kind"]} already running'
     for t in run:
         if clash(t, w): return f'can\'t run beside {t["key"]}'
     r = room(T, free, w)
     if not run: return None if r >= min(w['need'], 11) else f'only {free:.0f} GB free and nothing here is using it: something else is'
-    return None if r + (MARGIN / 2 if w.get('held') else 0) >= w['need'] else f'needs {w["need"]:.1f} GB, {max(r, 0):.1f} to spare'
+    return None if r + (bonus() if w.get('held') else 0) >= w['need'] else f'needs {w["need"]:.1f} GB, {max(r, 0):.1f} to spare'
 def line(T, now, small=None):
     """Everybody who waits, in order: held ones first, then the session that used least. Sets t['held'] = when it became held, or 0."""
     W = sorted((t for t in T if t['state'] == 'wait' and small in (None, tool(t))), key=lambda t: (t['t0'], t['id'])); first = {}; live = {}
@@ -191,7 +199,7 @@ def brief(me, w, T, now):
     run = [t for t in T if t['state'] == 'run']; end = lambda t: max(t['start'] + t['secs'], now + 5)
     for e in sorted({end(t) for t in run}):
         rest = [t for t in run if end(t) > e]
-        if not any(clash(t, w) for t in rest) and sum(t['kind'] == w['kind'] for t in rest) < MOST[w['kind']] and (not rest or w['need'] + booked(rest + [t for t in T if tool(t) and t not in rest], w) <= most() + MARGIN / 2):
+        if not any(clash(t, w) for t in rest) and sum(t['kind'] == w['kind'] for t in rest) < MOST[w['kind']] and (not rest or w['need'] + booked(rest + [t for t in T if tool(t) and t not in rest], w) <= most() + bonus()):
             return now + 1.5 * me['secs'] + 5 <= e
     return False
 def waiting_parents(T):
@@ -212,7 +220,7 @@ def decide(me, T, free, zac, now):
         why = blocked(w, T, free) or next((f'{h["key"]} has waited longest, it goes next' for h in held if tool(w) or not harmless(w, h, T) and not brief(w, h, T, now)), None)
         if w is me: return why
         if not why: return f'{w["key"]} is just ahead'
-        if w['held']: held.append(w)
+        if w['held'] and not full(w): held.append(w)                         # (one that waits for disk space must not hold up the rest)
 def forecast(T, now):
     """{id: rough seconds until it starts}: plays the queue forward with the usual run times"""
     T = [dict(t) for t in T]; at = now; out = {}
@@ -282,7 +290,7 @@ def keeper():
     k = open(DIR + 'keeper.lock', 'a')
     try: fcntl.flock(k, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: return
-    low = idle = told = 0; hist = []; long = []; calm = 0; base = []
+    low = idle = told = 0; hist = []; calm = 0; base = []
     while idle < 20:
         kids = tree(); zac = zac_playing(); now = time.time(); lv = level(); DISK[0] = disk(); ZAC[0] = zac_here(); hist = [(a, s) for a, s in hist if now - a < 10] + [(now, swap())]; grow = hist[-1][1] - min(s for _, s in hist)
         with locked():
@@ -299,14 +307,14 @@ def keeper():
             write(DIR + 'mac.json', {'playing': zac, 'here': ZAC[0], 'base': round(sorted(base)[len(base) // 2], 1), 'at': now, 'outside': {k: round(v, 1) for k, v in OUT.items() if v > 1.5}})
             if sum(OUT.values()) > 6 and now - told > 300: told = now; log('OUTSIDE the queue:', ', '.join(f'{k} {v:.1f} GB' for k, v in sorted(OUT.items(), key=lambda x: -x[1])[:4]))
             low = low + 1 if lv < 7 or grow > .15 and lv < 20 else 0
-            can = stoppable(run); long = [(a, x) for a, x in long if now - a < 600] + [(now, hist[-1][1])]; spilt = hist[-1][1] - min(x for _, x in long)
+            can = stoppable(run)
             if zac:
                 for t in (t for t in run if t['restart'] and not t.get('stopped')): stop(t, 'Zac opened the game')
-            elif spilt > BRAKE and grow > .15 and run and now > calm:            # the emergency brake: better one job lost than the whole Mac standing still
-                big = max((t for t in run if not t.get('stopped')), key=lambda t: t['now'], default=None)
-                if big: stop(big, f'emergency brake: {spilt:.0f} GB went to the disk in a few minutes and this was the biggest job ({big["now"]:.0f} GB; this Mac has about {most():.0f} to give). Make it smaller before you run it again'); calm = now + 20; long = [(now, hist[-1][1])]
+            elif (hist[-1][1] > BRAKE or DISK[0] < KEEP) and grow > .15 and run and now > calm:   # the emergency brake: better one job lost than the whole Mac standing still
+                big = max((t for t in run if not t.get('stopped')), key=lambda t: (t['restart'], t['now']), default=None)
+                if big: stop(big, f'emergency brake: {hist[-1][1]:.0f} GB of memory sits on the disk, {DISK[0]:.0f} GB of disk is left, and this was the biggest job ({big["now"]:.0f} GB; this Mac has about {most():.0f} to give). Make it smaller before you run it again'); calm = now + 20
             elif low >= 2 and len(run) > 1 and can and now > calm: stop(can[0], 'the Mac was running out of memory'); calm = now + 10
-            elif DISK[0] < DISK_LOW - .7 and hist[-1][1] > 4 and len(run) > 1 and can and now > calm: stop(can[0], f'only {DISK[0]:.0f} GB of disk left and {hist[-1][1]:.0f} GB of it is swap'); calm = now + 90
+            elif DISK[0] < DISK_LOW and hist[-1][1] > 4 and len(run) > 1 and can and now > calm: stop(can[0], f'only {DISK[0]:.0f} GB of disk left and {hist[-1][1]:.0f} GB of it is swap'); calm = now + 90
             elif low == 2: log(f'TIGHT {lv}% free, swap +{grow:.1f} GB, nothing here can be stopped:', *[f'{t["key"]} {t["now"]}' for t in run])
         time.sleep(1.5)
 def wake(): subprocess.Popen([sys.executable, '-I', os.path.realpath(__file__), 'keeper'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(DIR + 'keeper.err', 'a'))
@@ -376,8 +384,8 @@ def run(a, cmd, parent=None):
         print(f'[heavy] done, peak {t["peak"]:.1f} GB{big}', file=sys.stderr, flush=True); return code if code >= 0 else 128 - code
 def status():
     with locked(): T = tickets()
-    now = time.time(); SHARE.update(read(DIR + 'share.json', {})); z = read(DIR + 'mac.json', {}); BASE[0] = z.get('base', 7.); ZAC[0] = zac_here(); f = level() / 100 * TOTAL; eta = forecast(T, now); W = line(T, now)
-    print(f'{max(room(T, f), 0):.0f} of {TOTAL:.0f} GB to give out (everything else holds {BASE[0]:.0f}), swap in use {swap():.1f} GB, disk {disk():.0f} GB free' + (', Zac is at the Mac (a bit more kept free for him)' if ZAC[0] else ''))
+    now = time.time(); SHARE.update(read(DIR + 'share.json', {})); z = read(DIR + 'mac.json', {}); BASE[0] = z.get('base', 7.); ZAC[0] = zac_here(); DISK[0] = disk(); f = level() / 100 * TOTAL; eta = forecast(T, now); W = line(T, now)
+    print(f'{max(room(T, f), 0):.0f} of {TOTAL:.0f} GB to give out (everything else holds {BASE[0]:.0f}), swap in use {swap():.1f} GB, disk {disk():.0f} GB free' + (', Zac is at the Mac (a bit more kept free for him)' if ZAC[0] else ', a little spill allowed' if spill_ok() else ''))
     for t in sorted((t for t in T if t['state'] == 'run'), key=lambda t: t['start']): print(f'  running  {t["key"]:46s} {t["now"]:5.1f} GB of {t["need"]:.1f}  {now - t["start"]:.0f}s of about {t["secs"]:.0f}' + (' PAUSED by something (disk full?)' if t.get('frozen') else ''))
     for i, t in enumerate(sorted(W, key=lambda t: eta.get(t['id'], 1e9)), 1):
         print(f'  {i}. {"HELD  " if t["held"] else "waits "} {t["key"]:46s} {now - t["t0"]:.0f}s, ' + (f'about {eta[t["id"]] / 60:.0f} min to go' if t['id'] in eta else 'no time known') + f': {t["why"]}')
