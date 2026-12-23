@@ -1,51 +1,77 @@
 #!/usr/bin/env -S python3 -I
 """heavy: one traffic controller for every big program on Zac's 24 GB Mac (22 Dec 2026, Zac: "never any spill into swap, but harmony and progress
-between all the different sessions and projects").
+between all the different sessions and projects"; 23 Dec: "everything gets its turn, and nothing is stuck out of the queue for too long").
 
 Every heavy program asks here first. It starts the moment its memory really fits, and waits in a fair queue otherwise. Nobody polls or guesses.
-    heavy run  --kind blender [--key NAME] [--gb N] [--restart] [--quick] -- COMMAND...   run it when it fits (--restart: may be stopped and run again)
+    heavy run  --kind blender [--key NAME] [--gb N] [--restart] -- COMMAND...   run it when it fits (--restart: may be stopped and run again)
     heavy take --kind small --key NAME --pid $$     for shell scripts: returns when it's your turn; given back by itself when that pid ends
-    heavy status                                    who is running, who is waiting and why
+    heavy status                                    who is running, who is waiting, their place, why, and roughly how long
 
 How it decides
-  room     24 GB, minus everything else that's open, minus what every running job needs, minus 2 GB; and never more than what is really free right now, so
-           anything started outside this file counts too. No percentages to pass: if it fits, it goes.
-  sizes    learned. The first run of a thing uses DEFAULT; after that, the most it really used in its last 5 runs.
-  turns    quick jobs (small pictures, headless checks, peeks) go first, and long jobs leave space for one quick job. A long job that has waited its AGE
-           goes next: no other long job may pass it, and quick ones only while a long job is what's in its way.
-  too big  something that never fits beside others runs alone.
-  Zac      while he plays, --restart jobs stop at once and nothing new starts. They carry on after.
+  room     the Mac's memory, minus everything else that's open, minus what every running job needs, minus MARGIN; and never more than what is really free.
+  sizes    learned: the most it used in its last 5 runs. A name never seen before counts as big as the biggest of the last 8 jobs like it (same script,
+           other scene or place), then --gb, then DEFAULT; once it has run a while the booking comes down to what it really took.
+  turns    the session (chat) that has used the least lately goes first. Anything that fits may start meanwhile, so memory isn't left idle.
+  limit    the job that has been first in its session's line for LIMIT seconds is HELD: from then on nothing may start that could delay it. It goes as soon
+           as the jobs that were already running end, and may use half the margin. A session with many jobs has one in line at a time, so it can't take everybody's turns.
+  too big  something that never fits beside others runs alone; the limit gets it there too.
+  Zac      while he plays, --restart jobs stop at once and nothing new starts. They carry on after. While he only uses the Mac (keys or mouse in the last
+           HERE seconds, or a film playing) everything goes on at full speed, but EXTRA more memory stays free for him. (Measured 23 Dec: a render or ten busy
+           cores don't make the screen late, macOS puts his apps first; running out of memory does. A lower priority only cost two thirds of the work.)
   guard    if memory still runs out or swap starts growing, the newest --restart job stops, gives its memory back and queues again.
-If this file breaks, callers must carry on without it (godot.sh does). State: ~/.heavy (log, peaks.json, tickets/). Used by ~/creed/tools/godot.sh,
-~/dad-60-film/worlds/blend.py and ~/scripts/blender. Tests: ~/scripts/heavy-test."""
-import argparse, ctypes, fcntl, json, os, signal, subprocess, sys, time
-
-DIR = os.environ.get('HEAVY_DIR', os.path.expanduser('~/.heavy')) + '/'
-TOTAL, MARGIN, LANE = 24.0, 2.0, 3.5                                        # GB: the Mac, always left free, space kept for one quick job
-DEFAULT = {'small': 3.5, 'headless': 5.0, 'world': 17.0, 'blender': 7.0, 'ai': 10.0, 'other': 4.0}   # GB until measured
-MOST = {'small': 2, 'headless': 2, 'world': 1, 'blender': 2, 'ai': 1, 'other': 4}                    # at once (measured: 3 small pictures at once are slower than 2)
-CLASH = {('world', 'small'), ('world', 'headless'), ('world', 'ai')}         # never together (graphics hang, CREED spec section 0)
-QUICK = {'small', 'headless'}
-AGE = 180                                                                    # seconds before a waiting long job goes next: the same for every project (Zac, 23 Dec: "no film priority")
-GODOT = 'Godot_mono.app/Contents/MacOS/Godot'
+  killed   ask again with the same --pid and --key and you keep your place.
+  brake    if swap still grows by BRAKE GB in 10 minutes, the biggest job stops, restartable or not, and its session is told why.
+  inside   a job started by a running job goes along with it if it is no bigger; a bigger one asks for itself, and its parent (which only waits) stops counting.
+  strays   a program whose turn-taker died and that started anyway is counted as running.
+If this file breaks, callers must carry on without it (godot.sh does). State: ~/.heavy (log, sizes.json, share.json, tickets/). Used by
+~/creed/tools/godot.sh, ~/dad-60-film/worlds/blend.py and ~/scripts/blender. Tests: heavy-test beside this file."""
+import argparse, ctypes, fcntl, json, os, re, shutil, signal, subprocess, sys, time
 
 libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
 def sysctl(name, buf):
     n = ctypes.c_size_t(ctypes.sizeof(buf)); return buf if libc.sysctlbyname(name, ctypes.byref(buf), ctypes.byref(n), None, 0) == 0 else None
-def level():                                                                 # % of memory free, the Mac's own number
+DIR = os.environ.get('HEAVY_DIR', os.path.expanduser('~/.heavy')) + '/'
+m = sysctl(b'hw.memsize', ctypes.c_uint64()); TOTAL = m.value / 1e9 if m else 25.8   # GB as programs are measured (a "24 GB" Mac is 25.8 of these)
+HERE = 180; EXTRA = 2.5; ZAC = [False]                                       # seconds since his last key or mouse move; GB more kept free while he is at the Mac
+BRAKE = 6.0                                                                  # GB of new swap in 10 minutes (23 Dec: 140 GB in one night)
+MARGIN = 2.0                                                                # GB always left free
+EASE = 300
+LIMIT = 300                                                                 # seconds first in line before a job is held (from the 23 Dec replay)
+DEFAULT = {'small': 3.5, 'headless': 5.0, 'world': 17.0, 'blender': 7.0, 'ai': 10.0, 'other': 4.0, 'tool': 1.8}   # GB until anything like it was measured
+MOST = {'small': 2, 'headless': 2, 'world': 1, 'blender': 2, 'ai': 1, 'other': 4, 'tool': 8}                    # at once (measured: 3 small pictures at once are slower than 2)
+CLASH = {('world', 'small'), ('world', 'headless'), ('world', 'ai')}         # never together (graphics hang, CREED spec section 0)
+SETTLE = 90                                                                 # seconds until a running job has shown its full size
+HALF = 1800                                                                  # seconds until what a session used counts half
+GODOT = 'Godot_mono.app/Contents/MacOS/Godot'
+
+def level():                                                                 # % of memory not locked or squeezed. NOT free memory: open apps count as free here, so never trust it alone
     v = sysctl(b'kern.memorystatus_level', ctypes.c_int()); return v.value if v else 100
 def swap():                                                                  # GB of swap in use
     v = sysctl(b'vm.swapusage', (ctypes.c_uint64 * 4)()); return v[2] / 1e9 if v else 0.
-def size(pid):                                                               # GB a program really uses, graphics memory included
-    b = (ctypes.c_uint64 * 64)(); return b[9] / 1e9 if libc.proc_pid_rusage(pid, 0, ctypes.byref(b)) == 0 else 0.
+def usage(pid):                                                              # (GB a program really uses, graphics memory included; processor time so far)
+    b = (ctypes.c_uint64 * 64)(); return (b[9] / 1e9, b[2] + b[3]) if libc.proc_pid_rusage(pid, 0, ctypes.byref(b)) == 0 else (0., 0)
+def size(pid): return usage(pid)[0]
 def alive(pid): return libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), ctypes.byref((ctypes.c_uint64 * 17)()), 136) > 0   # false too for a finished program that nobody has collected yet
-def log(*a): print(time.strftime('%a %H:%M:%S'), *a, file=open(DIR + 'log', 'a'))
+def log(*a):
+    try: print(time.strftime('%a %H:%M:%S'), *a, file=open(DIR + 'log', 'a'))
+    except OSError: pass                                                     # full disk
+DISK = [99.]; DISK_LOW = 16.5                                                # GB free on the disk. disk-guard freezes renders at 15; a frozen one keeps its memory, that goes to swap, and swap fills the same disk (23 Dec: 4 -> 8 GB)
+def disk():
+    try: return float(os.environ.get('HEAVY_DISK') or 0) or shutil.disk_usage('/System/Volumes/Data').free / 2 ** 30
+    except OSError: return 99.
+def frozen(pid): b = (ctypes.c_uint32 * 34)(); return libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), ctypes.byref(b), 136) > 0 and b[1] == 4   # paused, by disk-guard for instance
+def place(pid):                                                              # "Python in creed/.lanes/towns"
+    b = ctypes.create_string_buffer(4096); n = os.path.basename(b.value.decode('utf8', 'replace')) if libc.proc_pidpath(pid, b, 4096) > 0 else '?'
+    c = ctypes.create_string_buffer(2352); d = c.raw[152:1176].split(b'\0')[0].decode('utf8', 'replace') if libc.proc_pidinfo(pid, 9, ctypes.c_uint64(0), c, 2352) > 0 else ''
+    return f'{n} in {"/".join(d.replace(os.path.expanduser("~") + "/", "").split("/")[:3])}'
 
 # ---- the queue: one small file per job, only ever touched while holding the lock
 class locked:
     def __enter__(s): os.makedirs(DIR + 'tickets', exist_ok=True); s.f = open(DIR + 'lock', 'a'); fcntl.flock(s.f, fcntl.LOCK_EX)
     def __exit__(s, *a): s.f.close()
-def write(path, d): open(path + '.new', 'w').write(json.dumps(d, indent=1)); os.replace(path + '.new', path)
+def write(path, d):
+    try: open(path + '.new', 'w').write(json.dumps(d, indent=1)); os.replace(path + '.new', path)
+    except OSError as e: print('[heavy] could not save:', e, file=sys.stderr)   # a full disk must not stop anybody's work
 def read(path, other):
     try: return json.load(open(path))
     except Exception: return other
@@ -58,59 +84,178 @@ def tickets():
     for f in os.listdir(DIR + 'tickets'):
         t = read(DIR + 'tickets/' + f, None) if f.endswith('.json') else None
         if not t: continue
+        t.setdefault('who', t['kind']); t.setdefault('secs', 120)            # (tickets an older heavy made)
         if any(alive(p) for p in [t['pid'], *t['kids']]): out.append(t)
         else: finish(t)
     return out
-def learned(t): v = read(DIR + 'peaks.json', {}).get(t['key']); return round(max(v) * 1.05 + .2, 1) if v else None
-def learn(t):
-    if t['peak'] < .5: return
-    d = read(DIR + 'peaks.json', {}); d[t['key']] = (d.get(t['key'], []) + [round(t['peak'], 1)])[-5:]; write(DIR + 'peaks.json', d)
 
+# ---- sizes: {name: [[GB, seconds], ... last 5]}
+def family(key):                                                             # names that load much the same, nearest first: the place or the scene's own words left off, then its project
+    k = ' '.join(w for w in key.split() if not w.startswith('/')); peek = ' peek' if k.endswith(' peek') else ''; m = re.match(r'blender film \S+', k)
+    if m: return [m[0] + peek, 'blender film' + peek]
+    return [re.sub(r'/[^/ ]*$', '/', k) if '/' in k else re.sub(r'[-_ ][^-_ ]*$', '', k), ' '.join(re.split('[-_ ]', k)[:3])]
+def like(v, usual):
+    """The size to expect from a family's last few: the biggest, unless it is an odd one out (more than twice the next). One or two readings alone never
+    count for more than twice the usual (23 Dec: a full game window filed as a small check made every small check wait for 21 GB)."""
+    v = sorted(v); return min(v[-1], 2 * usual) if len(v) < 3 else v[-2] if v[-1] > 2 * v[-2] else v[-1]
+def guess(key, kind, gb, S):
+    """(GB, seconds) to expect, and whether it was measured before"""
+    if kind == 'tool': m = middling(key, kind, gb, {key: S[key]} if S.get(key) else S); return m, 20, True   # (many and small: the middle is right on the whole)
+    if S.get(key): v = S[key]; return round(max(p for p, _ in v) * 1.05 + .2, 1), sorted(s for _, s in v)[len(v) // 2], True
+    for f in family(key):
+        v = [x for k, w in S.items() if f in family(k) for x in w][-8:]      # (S keeps the newest names last)
+        if v: return round(max(like([p for p, _ in v], DEFAULT[kind]) * 1.05 + .2, gb or .6 * DEFAULT[kind]), 1), sorted(s for _, s in v)[len(v) // 2], False
+    return gb or DEFAULT[kind], 120, False
+def middling(key, kind, gb, S):
+    """the middle size of its family: what a job nobody measured most likely needs"""
+    for f in family(key):
+        v = sorted(p for k, w in S.items() if f in family(k) for p, _ in w[-8:])
+        if v: return round(max(v[len(v) // 2] * 1.05 + .2, .6 * DEFAULT[kind]), 1) if len(v) > 2 else min(DEFAULT[kind], round(v[0] * 1.05 + .2, 1))   # one or two readings may not hold a job up
+    return gb or DEFAULT[kind]
+def sizes(): return read(DIR + 'sizes.json', None) or {k: [[p, 120] for p in v] for k, v in read(DIR + 'peaks.json', {}).items()}
+def learn(t, secs):
+    if t['peak'] < .5 and secs < 5 or t.get('stopped'): return               # it never got going, or was stopped halfway: that says nothing about its size
+    S = sizes(); v = S.pop(t['key'], []); S[t['key']] = (v + [[round(t['peak'], 1), round(secs)]])[-5:]; write(DIR + 'sizes.json', S)
+    write(DIR + 'peaks.json', {k: [p for p, _ in v] for k, v in S.items()})  # (so the older heavy can come back any time)
+
+# ---- shares: what each session used lately (GB x minutes, half forgotten after HALF) and when its last turn in line was
+SHARE = {}
+def used(who, now): s = SHARE.get(who); return s['used'] * .5 ** (max(0, now - s['at']) / HALF) if s else 0.
+def credit(who, gbmin, now): SHARE[who] = {'turn': 0, **SHARE.get(who, {}), 'used': used(who, now) + gbmin, 'at': now}
+TURN = 40                                                                    # GB x minutes of a full turn: a smaller one gives the session's next job a head start
+def ended(who, gbmin, start, now):
+    credit(who, gbmin, now); s = SHARE[who]
+    if s['turn'] == start: s['turn'] -= LIMIT * max(0, 1 - gbmin / TURN)      # it was the session's turn, and a small one (a 1-second check cost its session 5 minutes)
+def started(t, T, now):                                                      # the first in a session's line has gone: the next one's clock starts now
+    if t is min((x for x in T if x['state'] == 'wait' and x['who'] == t['who'] or x is t), key=lambda x: (x['t0'], x['id'])): credit(t['who'], 0, now); SHARE[t['who']]['turn'] = now
 def finish(t):
-    if t['state'] == 'run': learn(t); log('end  ', t['key'], f'peak {t["peak"]:.1f} GB, {time.time() - t["start"]:.0f}s, {level()}% free, swap {swap():.1f} GB')
+    if t['state'] == 'run':
+        now = time.time(); secs = now - t['start']; learn(t, secs); SHARE.update(read(DIR + 'share.json', {})); ended(t['who'], t['peak'] * secs / 60, t['start'], now); write(DIR + 'share.json', SHARE)
+        log('end  ', t['key'], f'peak {t["peak"]:.1f} GB, {secs:.0f}s, {level()}% free, swap {swap():.1f} GB')
     drop(t)
 
+def grown(t, now):
+    """What a running job is booked at. A first guess comes down to what the job really took once it has run a while (Blender is at its full size after 15 s,
+    CREED's pictures after SETTLE); a job that goes past its booking takes the bigger number."""
+    n = t['need'] if t.get('sure') or now - t['start'] < SETTLE else min(t['need'], t['peak'] * 1.1 + .3); return max(n, t['now'])
+
 # ---- the decision (no side effects, so heavy-test can try any situation)
-BASE = [5.]                                                                  # GB the rest of the Mac holds on to (keeper measures it)
-def room(T, free):
-    """The smaller of two answers. Real free memory alone is not enough: with the full CREED world loaded (19.8 GB) it swung between 5 and 18 GB "free" from
-    second to second, a Blender was let in on an 18 and 1 GB went to disk (22 Dec). So the booked sizes have to fit in the Mac as well."""
+BASE = [7.]                                                                  # GB the rest of the Mac holds on to (keeper measures it)
+def margin(): return MARGIN + (EXTRA if ZAC[0] else 0)
+def most(): return TOTAL - BASE[0] - margin()
+# Small tools (Python that checks buildings, finishes film frames: 750 of them tonight, 1-4 GB, 15 s each) have a lane of their own. An ordinary ticket for each
+# made 200 of them wait an hour in the replay; none at all wrote 100 GB to disk. They share LANE GB, and while any are about, big jobs leave RESERVE alone.
+LANE = 8.0; RESERVE = 5.0
+def tool(t): return t['kind'] == 'tool' and t['need'] <= LANE               # (a tool bigger than the lane is an ordinary job)
+NOW = [0.]
+def takes(t): return t['now'] * 1.1 if NOW[0] - t['start'] > 8 else t['need']   # a running tool counts at what it really uses (on average half its peak), a fresh one at its guess
+def booked(T, me=None):
+    """GB given out. For a big job at least RESERVE is kept for the lane as long as a tool runs or waits."""
+    small = sum(takes(t) for t in T if t['state'] == 'run' and tool(t)); return sum(t['need'] for t in T if t['state'] == 'run' and not tool(t)) + (max(small, RESERVE) if (me is None or not tool(me)) and any(tool(t) for t in T) else small)
+def room(T, free, me=None):
+    """The smaller of two answers. "Free" alone is not enough: it swings by 10 GB from second to second while graphics memory is locked and let go
+    (22 Dec: a Blender was let in on an 18 and 1 GB went to disk). So the booked sizes have to fit in the Mac as well."""
     run = [t for t in T if t['state'] == 'run']
-    return min(free - sum(max(0, t['need'] - t['now']) for t in run), TOTAL - BASE[0] - sum(t['need'] for t in run)) - MARGIN
-def blocked(w, T, free, now):
+    return min(free - sum(max(0, t['need'] - t['now']) for t in run) - margin(), most() - booked(T, me))
+def clash(a, b): return (a['kind'], b['kind']) in CLASH or (b['kind'], a['kind']) in CLASH
+def blocked(w, T, free):
     """None if w fits right now, else why not"""
     run = [t for t in T if t['state'] == 'run']; same = sum(t['kind'] == w['kind'] for t in run)
+    if tool(w): n = sum(takes(t) for t in run if tool(t)); return f'the lane for small tools is full ({n:.1f} of {LANE:.0f} GB)' if n and n + w['need'] > LANE else None
     if same >= MOST[w['kind']]: return f'{same} {w["kind"]} already running'
     for t in run:
-        if (t['kind'], w['kind']) in CLASH or (w['kind'], t['kind']) in CLASH: return f'can\'t run beside {t["key"]}'
-    r = room(T, free)
+        if clash(t, w): return f'can\'t run beside {t["key"]}'
+    r = room(T, free, w)
     if not run: return None if r >= min(w['need'], 11) else f'only {free:.0f} GB free and nothing here is using it: something else is'
-    lane = 0 if w['quick'] or not any(t['quick'] for t in T) and now - QUICK_SEEN[0] > 600 else max(0, LANE - sum(t['need'] for t in run if t['quick']))
-    return None if r >= w['need'] + lane else f'needs {w["need"]:.1f} GB{" + a space for quick jobs" if lane else ""}, {max(r, 0):.1f} to spare'
-QUICK_SEEN = [0.]
+    return None if r + (MARGIN / 2 if w.get('held') else 0) >= w['need'] else f'needs {w["need"]:.1f} GB, {max(r, 0):.1f} to spare'
+def line(T, now, small=None):
+    """Everybody who waits, in order: held ones first, then the session that used least. Sets t['held'] = when it became held, or 0."""
+    W = sorted((t for t in T if t['state'] == 'wait' and small in (None, tool(t))), key=lambda t: (t['t0'], t['id'])); first = {}; live = {}
+    for t in T:
+        if t['state'] == 'run': live[t['who']] = live.get(t['who'], 0) + t['need'] * (now - t['start']) / 60
+    for t in W: t['held'] = 0; first.setdefault(t['who'], t)
+    for t in first.values():
+        big = t.get('big', t['need'])
+        h = max(t['t0'], SHARE.get(t['who'], {}).get('turn', 0)) + LIMIT; t['held'] = h if now >= h else 0
+        # A guess that keeps a job (and all behind it) waiting comes down to its family's middle size within EASE seconds (23 Dec replay: a picture booked at 12.6 GB used 3.2)
+        t['need'] = round(max(t['low'], big - (big - t['low']) * max(0, now - h) / EASE), 1) if not t.get('sure', True) and t.get('low', big) < big else big
+    return sorted(W, key=lambda t: (0, t['held'], t['t0']) if t['held'] else (1, used(t['who'], now) + live.get(t['who'], 0), t['t0']))
+def harmless(me, w, T):
+    """True if w could still start the moment the jobs that were running when it became held are gone, with me running too"""
+    late = [t for t in T if t['state'] == 'run' and t['start'] > w['held']] + [me]
+    return not any(clash(t, w) for t in late) and sum(t['kind'] == w['kind'] for t in late) < MOST[w['kind']] and w['need'] + booked([{**t, 'state': 'run'} for t in late] + [t for t in T if tool(t) and t not in late], w) <= most()
+BRIEF = 600                                                                  # seconds a held job may be passed by jobs that will be done before its place is free
+def brief(me, w, T, now):
+    """True if I should be finished before w could start anyway (each running job is expected to take its usual time)"""
+    if now - w['held'] > BRIEF: return False
+    run = [t for t in T if t['state'] == 'run']; end = lambda t: max(t['start'] + t['secs'], now + 5)
+    for e in sorted({end(t) for t in run}):
+        rest = [t for t in run if end(t) > e]
+        if not any(clash(t, w) for t in rest) and sum(t['kind'] == w['kind'] for t in rest) < MOST[w['kind']] and (not rest or w['need'] + booked(rest + [t for t in T if tool(t) and t not in rest], w) <= most() + MARGIN / 2):
+            return now + 1.5 * me['secs'] + 5 <= e
+    return False
+def waiting_parents(T):
+    """Running jobs that only wait for a job they started themselves: they must not stand in its way (it would wait for its own parent for ever)"""
+    by = {t['id']: t for t in T}; out = set()
+    for t in T:
+        while t['state'] == 'wait' and t.get('in') in by and t['in'] not in out: out.add(t['in']); t = {**by[t['in']], 'state': 'wait'}
+    return out
 def decide(me, T, free, zac, now):
+    """None: go. Everybody walks the same line, and only a job that can really go stops the ones behind it, so nobody can wait in a circle."""
+    NOW[0] = now
     if zac: return 'Zac is playing'
-    old = lambda t: not t['quick'] and now - t['t0'] > AGE
-    queue = sorted((t for t in T if t['state'] == 'wait' and (t is me or now - t['beat'] < 8)), key=lambda t: (0 if old(t) else 1 if t['quick'] else 2, t['t0'], t['id']))
-    for w in queue:
-        why = blocked(w, T, free, now)
+    idle = waiting_parents(T); T = [t for t in T if t['id'] not in idle]
+    if me.get('in'): return blocked(me, T, free)                             # (its parent holds a turn until this one is done, so it doesn't stand in line)
+    if DISK[0] < DISK_LOW and any(t['state'] == 'run' for t in T): return f'only {DISK[0]:.0f} GB of disk left: what runs may finish, nothing new beside it'
+    held = []
+    for w in line([t for t in T if t['state'] == 'run' or t is me or now - t['beat'] < 20], now, tool(me)):
+        why = blocked(w, T, free) or next((f'{h["key"]} has waited longest, it goes next' for h in held if tool(w) or not harmless(w, h, T) and not brief(w, h, T, now)), None)
         if w is me: return why
         if not why: return f'{w["key"]} is just ahead'
-        if old(w):
-            if not me['quick']: return f'{w["key"]} has waited longest, it goes next'
-            quiet = [t for t in T if not (t['state'] == 'run' and t['quick'])]; got = free + sum(t['now'] for t in T if t['state'] == 'run' and t['quick'])
-            if not blocked(w, quiet, got, now): return f'{w["key"]} has waited longest, it goes next'
+        if w['held']: held.append(w)
+def forecast(T, now):
+    """{id: rough seconds until it starts}: plays the queue forward with the usual run times"""
+    T = [dict(t) for t in T]; at = now; out = {}
+    ends = lambda t: max(at + 5, t['start'] + t['secs'])
+    for _ in range(200):
+        for t in T: t['beat'] = at; t['now'] = t['need'] if t['state'] == 'run' else 0
+        go = next((t for t in line(T, at) if decide(t, T, TOTAL, False, at) is None), None)
+        if go: out[go['id']] = at - now; go.update(state='run', start=at); continue
+        run = [t for t in T if t['state'] == 'run']
+        if not run or not any(t['state'] == 'wait' for t in T): break
+        e = min(run, key=ends); at = ends(e); T.remove(e)
+    return out
 
 # ---- Zac's own game: a Godot that no Claude session started
-def rest(mine):                                                               # half of what everything else adds up to: idle apps squeeze down to about that (10 GB of them left 20 free)
-    ps = (int(x) for x in subprocess.run(['/bin/ps', '-axo', 'pid='], capture_output=True, text=True).stdout.split()); return max(3.5, sum(size(p) for p in ps if p not in mine) / 2)
+CPU = {}; OUT = {}
+def rest(mine):
+    """What everything else holds on to. Idle programs squeeze down to about half (10 GB of them left 20 free); one that is big and busy doesn't."""
+    ps = [int(x) for x in subprocess.run(['/bin/ps', '-axo', 'pid='], capture_output=True, text=True).stdout.split()]; s = 0; now = time.time(); OUT.clear()
+    for p in ps:
+        if p in mine: continue
+        gb, cpu = usage(p); c, a = CPU.get(p, (cpu, now)); CPU[p] = (cpu, now); busy = gb > .8 and (cpu - c) / 24e6 > .05 * (now - a); s += gb if busy else gb / 2
+        if busy: n = place(p); OUT[n] = OUT.get(n, 0) + gb
+    for p in set(CPU) - set(ps): del CPU[p]
+    return max(3.5, s)
+try:
+    cg = ctypes.CDLL('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices').CGEventSourceSecondsSinceLastEventType; cg.restype = ctypes.c_double; cg.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+except (OSError, AttributeError): cg = None
+FILM = [0., False]
+def film():                                                                  # something keeps the screen on (YouTube, a film, a call): he may be watching without touching anything
+    if time.time() - FILM[0] > 15:
+        o = subprocess.run(['/usr/bin/pmset', '-g', 'assertions'], capture_output=True, text=True).stdout; FILM[:] = [time.time(), any('PreventUserIdleDisplaySleep named' in l and '(caffeinate)' not in l for l in o.splitlines())]
+    return FILM[1]
+def zac_here():
+    if os.environ.get('HEAVY_HERE'): return os.environ['HEAVY_HERE'] == '1'   # (tests)
+    try: return bool(cg) and cg(0, 0xffffffff) < HERE or film()
+    except Exception: return False
 def zac_playing():
     for p in subprocess.run(['/usr/bin/pgrep', '-f', GODOT], capture_output=True, text=True).stdout.split():
         c = subprocess.run(['/bin/ps', '-ww', '-o', 'command=', '-p', p], capture_output=True, text=True).stdout.split()
         if not c or not c[0].endswith(GODOT): continue
         e = subprocess.run(['/bin/ps', '-Eww', '-o', 'command=', '-p', p], capture_output=True, text=True).stdout.split()
         if 'CREED_FOCUS=1' in e: return True
-        if 'CLAUDECODE=1' not in e and not any(x in ('--headless', '--import') or x.startswith(('--shots', '--check')) for x in c): return True
+        if 'CLAUDECODE=1' not in e and not any(x in ('--headless', '--import') or re.match(r'--(shots|check|nomouse|[a-z-]*test\b)', x) for x in c): return True   # (23 Dec 03:20: a "--ui-test" started by launchd was taken for Zac)
     return False
 
 # ---- the keeper: one background process while there are jobs. Measures them, learns sizes, and is the crash guard. Any waiting job restarts it if it dies.
@@ -118,31 +263,50 @@ def tree():
     kids = {}
     for l in subprocess.run(['/bin/ps', '-axo', 'pid=,ppid='], capture_output=True, text=True).stdout.splitlines(): p, q = map(int, l.split()); kids.setdefault(q, []).append(p)
     return kids
-def under(p, kids): return [x for k in kids.get(p, []) for x in (k, *under(k, kids))]
+def under(p, kids): return [x for k in kids.get(p, []) if k != os.getpid() for x in (k, *under(k, kids))]   # never the keeper itself: a job that woke it would never end
 def stop(t, why):
-    t['stopped'] = why; save(t); log('STOP', t['key'], f'({t["now"]:.1f} GB):', why, f'| {level()}% free, swap {swap():.1f} GB')
+    t['stopped'] = why; save(t); os.makedirs(DIR + 'stopped', exist_ok=True); open(f'{DIR}stopped/{t["pid"]}', 'w').write(why + '\n')   # (for shell scripts: godot.sh shows it)
+    log('STOP', t['key'], f'({t["now"]:.1f} GB):', why, f'| {level()}% free, swap {swap():.1f} GB')
     for p in t['kids']:
         try: os.kill(p, signal.SIGTERM)
         except ProcessLookupError: pass
+def stray(t, kids, now):
+    """A job still "waiting" whose turn-taker is gone, but whose program runs: count it (23 Dec, a 10 GB game ran 3 minutes unseen)"""
+    if t['state'] != 'wait' or now - t['beat'] < 20: return
+    k = under(t['pid'], kids)
+    if sum(map(size, k)) > .5: t.update(state='run', start=now, kids=k); save(t); log('STRAY', t['key'], 'started without its turn, counting it from now')
+def stoppable(run):
+    """who may be stopped when memory runs out, best first: the newest, but never one that was stopped twice already (it would start over for ever)"""
+    return sorted((t for t in run if t['restart'] and not t.get('stopped') and t.get('stops', 0) < 2), key=lambda t: (t.get('stops', 0), -t['start']))
 def keeper():
     k = open(DIR + 'keeper.lock', 'a')
     try: fcntl.flock(k, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: return
-    low = idle = 0; hist = []; calm = 0
+    low = idle = told = 0; hist = []; long = []; calm = 0; base = []
     while idle < 20:
-        kids = tree(); zac = zac_playing(); now = time.time(); lv = level(); hist = [(a, s) for a, s in hist if now - a < 10] + [(now, swap())]; grow = hist[-1][1] - min(s for _, s in hist)
+        kids = tree(); zac = zac_playing(); now = time.time(); lv = level(); DISK[0] = disk(); ZAC[0] = zac_here(); hist = [(a, s) for a, s in hist if now - a < 10] + [(now, swap())]; grow = hist[-1][1] - min(s for _, s in hist)
         with locked():
-            T = tickets(); run = [t for t in T if t['state'] == 'run']; idle = 0 if T else idle + 1
+            T = tickets(); idle = 0 if T else idle + 1
+            for t in T: stray(t, kids, now)
+            run = [t for t in T if t['state'] == 'run']
             for t in run:
-                t['kids'] = sorted({*under(t['pid'], kids), *(p for p in t['kids'] if alive(p) and p in {x for v in kids.values() for x in v})}); t['now'] = round(sum(map(size, t['kids'])), 2)
-                t['peak'] = max(t['peak'], t['now']); t['need'] = max(t['need'], t['now']); save(t)
-            write(DIR + 'mac.json', {'playing': zac, 'base': round(rest({p for t in run for p in t['kids']}), 1), 'at': now})
-            if any(t['quick'] for t in T): write(DIR + 'quick.json', now)
+                own = {x for c in T if c.get('in') == t['id'] for x in (c['pid'], *c['kids'], *under(c['pid'], kids))}   # (what a job inside this one uses is on that one's ticket)
+                t['kids'] = sorted({*([t['pid']] if t['kind'] == 'tool' else []), *under(t['pid'], kids), *(p for p in t['kids'] if alive(p) and p in {x for v in kids.values() for x in v})} - own); t['now'] = round(sum(map(size, t['kids'])), 2)
+                t['peak'] = max(t['peak'], t['now']); t['need'] = grown(t, now); ice = any(map(frozen, t['kids']))
+                if ice and not t.get('frozen'): log('FROZEN', t['key'], 'is paused by something (disk-guard?), it keeps its memory until it goes on')
+                t['frozen'] = ice; save(t)
+            base = (base + [rest({p for t in run for p in t['kids']})])[-20:]   # (the middle of the last half minute: a compiler's blip shouldn't hold the queue up)
+            write(DIR + 'mac.json', {'playing': zac, 'here': ZAC[0], 'base': round(sorted(base)[len(base) // 2], 1), 'at': now, 'outside': {k: round(v, 1) for k, v in OUT.items() if v > 1.5}})
+            if sum(OUT.values()) > 6 and now - told > 300: told = now; log('OUTSIDE the queue:', ', '.join(f'{k} {v:.1f} GB' for k, v in sorted(OUT.items(), key=lambda x: -x[1])[:4]))
             low = low + 1 if lv < 7 or grow > .15 and lv < 20 else 0
-            can = sorted((t for t in run if t['restart'] and not t.get('stopped')), key=lambda t: -t['start'])
+            can = stoppable(run); long = [(a, x) for a, x in long if now - a < 600] + [(now, hist[-1][1])]; spilt = hist[-1][1] - min(x for _, x in long)
             if zac:
-                for t in can: stop(t, 'Zac opened the game')
+                for t in (t for t in run if t['restart'] and not t.get('stopped')): stop(t, 'Zac opened the game')
+            elif spilt > BRAKE and grow > .15 and run and now > calm:            # the emergency brake: better one job lost than the whole Mac standing still
+                big = max((t for t in run if not t.get('stopped')), key=lambda t: t['now'], default=None)
+                if big: stop(big, f'emergency brake: {spilt:.0f} GB went to the disk in a few minutes and this was the biggest job ({big["now"]:.0f} GB; this Mac has about {most():.0f} to give). Make it smaller before you run it again'); calm = now + 20; long = [(now, hist[-1][1])]
             elif low >= 2 and len(run) > 1 and can and now > calm: stop(can[0], 'the Mac was running out of memory'); calm = now + 10
+            elif DISK[0] < DISK_LOW - .7 and hist[-1][1] > 4 and len(run) > 1 and can and now > calm: stop(can[0], f'only {DISK[0]:.0f} GB of disk left and {hist[-1][1]:.0f} GB of it is swap'); calm = now + 90
             elif low == 2: log(f'TIGHT {lv}% free, swap +{grow:.1f} GB, nothing here can be stopped:', *[f'{t["key"]} {t["now"]}' for t in run])
         time.sleep(1.5)
 def wake(): subprocess.Popen([sys.executable, '-I', os.path.realpath(__file__), 'keeper'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(DIR + 'keeper.err', 'a'))
@@ -152,34 +316,52 @@ def keeper_up():
         except BlockingIOError: return True
 
 # ---- asking for a turn
-def take(a, pid, t0=None):
+def inside(pid):
+    """the running job this one is already part of, if any"""
+    try:
+        own = {p: t for t in sorted(tickets(), key=lambda t: t['start']) if t['state'] == 'run' for p in (t['pid'], *t['kids'])}; up = {k: p for p, v in tree().items() for k in v} if own else {}
+        for _ in range(60):
+            if pid in own: return own[pid]
+            pid = up.get(pid, 0)
+    except Exception: pass                                                   # no queue yet, or it can't be read: an ordinary job
+def take(a, pid, t0=None, stops=0, parent=None):
+    try: os.remove(f'{DIR}stopped/{pid}')                                      # (an old note for a program that had this number before)
+    except OSError: pass
     os.makedirs(DIR + 'tickets', exist_ok=True); now = time.time(); key = a.key if a.key and a.key.startswith(a.kind) else f'{a.kind} {a.key or "?"}'
-    t = dict(id=f'{pid}-{int(now * 1000)}', pid=pid, kids=[], kind=a.kind, key=key, quick=a.quick or a.kind in QUICK, restart=a.restart, state='wait', t0=t0 or now, beat=now, start=0, now=0., peak=0., need=0., why='')
-    t['need'] = a.gb or learned(t) or DEFAULT[a.kind]; told = None; t1 = now
+    who = os.environ.get('HEAVY_WHO') or os.environ.get('T3CODE_THREAD_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or os.getcwd()
+    t = dict(id=f'{pid}-{int(now * 1000)}', pid=pid, kids=[], kind=a.kind, key=key, who=who, restart=a.restart, state='wait', t0=t0 or now, beat=now, start=0, now=0., peak=0., why='', held=0, stops=stops, **({'in': parent['id']} if parent else {}))
+    t['need'], t['secs'], t['sure'] = guess(key, a.kind, a.gb, sizes()); t['big'] = t['need']; t['low'] = min(t['need'], middling(key, a.kind, a.gb, sizes())); told = None; t1 = now
+    with locked():                                                           # asked before and the turn-taker was killed (T3 ends a chat's Python programs 2 minutes after its turn): keep the old place in line
+        for x in tickets():
+            if x['pid'] == pid and x['state'] == 'wait' and x['key'] == key: t['t0'] = min(t['t0'], x['t0']); drop(x)
     while True:
         if not alive(pid): sys.exit(1)
         if not keeper_up(): wake()
-        z = read(DIR + 'mac.json', {}); zac = z.get('playing') if time.time() - z.get('at', 0) < 10 else zac_playing(); BASE[0] = z.get('base', 5.)
+        z = read(DIR + 'mac.json', {}); zac = z.get('playing') if time.time() - z.get('at', 0) < 10 else zac_playing(); BASE[0] = z.get('base', 7.); ZAC[0] = z.get('here', False); DISK[0] = disk()
         with locked():
-            now = time.time(); t['beat'] = now; QUICK_SEEN[0] = read(DIR + 'quick.json', 0); T = [x for x in tickets() if x['id'] != t['id']] + [t]; why = decide(t, T, level() / 100 * TOTAL, zac, now); t['why'] = why or ''
-            if not why: t.update(state='run', start=now)
+            now = time.time(); t['beat'] = now; SHARE.clear(); SHARE.update(read(DIR + 'share.json', {})); T = [x for x in tickets() if x['id'] != t['id']] + [t]; why = decide(t, T, level() / 100 * TOTAL, zac, now); t['why'] = why or ''
+            if not why: started(t, T, now); write(DIR + 'share.json', SHARE); t.update(state='run', start=now)
             save(t)
         if not why:
             if told: print(f'[heavy] go, after {now - t1:.0f}s', file=sys.stderr, flush=True)
             log('start', t['key'], f'needs {t["need"]:.1f} GB, waited {now - t["t0"]:.0f}s, {level()}% free'); return t
-        kind = why.split(',')[0]
-        if told is None or now - told > 60: print(f'[heavy] waiting: {why}', file=sys.stderr, flush=True); told = now
+        if told is None or now - told > 60:
+            f = forecast(T, now); n = sum(x < f.get(t['id'], 1e9) for x in f.values()) + 1; say = f'about {f[t["id"]] / 60:.0f} min' if t['id'] in f else 'no time known'
+            print(f'[heavy] waiting: {why} (number {n} in line, {say})', file=sys.stderr, flush=True); told = now
         time.sleep(1)
 def done(t):
     with locked(): t = read(f'{DIR}tickets/{t["id"]}.json', t); finish(t); return t
-def run(a, cmd):
-    t0 = None; p = None
+def run(a, cmd, parent=None):
+    env = {**os.environ, 'HEAVY_TURN': '1'}; t0 = None; p = None; stops = 0
     def leave(s, _):
         if p and p.poll() is None: p.terminate()
         sys.exit(128 + s)
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(s, leave)
     while True:
-        t = take(a, os.getpid(), t0); t0 = t['t0']; p = subprocess.Popen(cmd)
+        try: t = take(a, os.getpid(), t0, stops, parent)
+        except Exception as e:                                               # heavy itself is broken (full disk, no folder): the work comes first
+            print(f'[heavy] broken ({e!r}), starting without a turn', file=sys.stderr, flush=True); p = subprocess.Popen(cmd); return p.wait()
+        t0 = t['t0']; p = subprocess.Popen(cmd, env=env)
         with locked(): t['kids'] = [p.pid]; save(t)
         try: code = p.wait()
         finally:
@@ -187,20 +369,31 @@ def run(a, cmd):
                 try: p.wait(5)
                 except subprocess.TimeoutExpired: p.kill()
             t = done(t)
-        if a.restart and t.get('stopped'): print(f'[heavy] stopped: {t["stopped"]}. It queues again and carries on by itself.', file=sys.stderr, flush=True); continue
-        print(f'[heavy] done, peak {t["peak"]:.1f} GB', file=sys.stderr, flush=True); return code if code >= 0 else 128 - code
+        if a.restart and t.get('stopped'): stops += 'memory' in t['stopped'] or 'disk' in t['stopped']; print(f'[heavy] stopped: {t["stopped"]}. It queues again and carries on by itself.', file=sys.stderr, flush=True); continue
+        if t.get('stopped'): print(f'[heavy] stopped: {t["stopped"]}.', file=sys.stderr, flush=True); return 75
+        big = f': more than this Mac has to give (about {most():.0f}), so everything else had to stand still. Use less if you can (smaller pictures, fewer things loaded, in parts)' if t['peak'] > most() else ''
+        print(f'[heavy] done, peak {t["peak"]:.1f} GB{big}', file=sys.stderr, flush=True); return code if code >= 0 else 128 - code
 def status():
     with locked(): T = tickets()
-    BASE[0] = read(DIR + 'mac.json', {}).get('base', 5.); f = level() / 100 * TOTAL; print(f'{f:.0f} of {TOTAL:.0f} GB free, {max(room(T, f), 0):.0f} GB to give out, swap in use {swap():.1f} GB')
-    for t in sorted(T, key=lambda t: (t['state'], t['t0'])): print(f'  running  {t["key"]:46s} {t["now"]:5.1f} GB of {t["need"]:.1f}  {time.time() - t["start"]:.0f}s' if t['state'] == 'run' else f'  waiting  {t["key"]:46s} {time.time() - t["t0"]:.0f}s: {t["why"]}')
+    now = time.time(); SHARE.update(read(DIR + 'share.json', {})); z = read(DIR + 'mac.json', {}); BASE[0] = z.get('base', 7.); ZAC[0] = zac_here(); f = level() / 100 * TOTAL; eta = forecast(T, now); W = line(T, now)
+    print(f'{max(room(T, f), 0):.0f} of {TOTAL:.0f} GB to give out (everything else holds {BASE[0]:.0f}), swap in use {swap():.1f} GB, disk {disk():.0f} GB free' + (', Zac is at the Mac (a bit more kept free for him)' if ZAC[0] else ''))
+    for t in sorted((t for t in T if t['state'] == 'run'), key=lambda t: t['start']): print(f'  running  {t["key"]:46s} {t["now"]:5.1f} GB of {t["need"]:.1f}  {now - t["start"]:.0f}s of about {t["secs"]:.0f}' + (' PAUSED by something (disk full?)' if t.get('frozen') else ''))
+    for i, t in enumerate(sorted(W, key=lambda t: eta.get(t['id'], 1e9)), 1):
+        print(f'  {i}. {"HELD  " if t["held"] else "waits "} {t["key"]:46s} {now - t["t0"]:.0f}s, ' + (f'about {eta[t["id"]] / 60:.0f} min to go' if t['id'] in eta else 'no time known') + f': {t["why"]}')
+    for k, v in read(DIR + 'mac.json', {}).get('outside', {}).items(): print(f'  outside the queue: {k} {v:.1f} GB')
     if not T: print('  nothing heavy running or waiting')
 
 if __name__ == '__main__':
     argv = sys.argv[1:]; cmd = argv[argv.index('--') + 1:] if '--' in argv else []; argv = argv[:argv.index('--')] if '--' in argv else argv
     P = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); P.add_argument('do', choices=['run', 'take', 'status', 'keeper']); P.add_argument('--kind', default='other', choices=list(DEFAULT))
-    P.add_argument('--key', default=''); P.add_argument('--gb', type=float); P.add_argument('--pid', type=int); P.add_argument('--restart', action='store_true'); P.add_argument('--quick', action='store_true'); a = P.parse_args(argv)
+    P.add_argument('--key', default=''); P.add_argument('--gb', type=float); P.add_argument('--pid', type=int); P.add_argument('--restart', action='store_true'); P.add_argument('--quick', action='store_true', help='(not needed any more)'); a = P.parse_args(argv)
     if a.do == 'status': status()
     elif a.do == 'keeper': keeper()
-    elif a.do == 'take': take(a, a.pid or os.getppid())
-    elif not cmd: sys.exit('nothing to run: heavy run --kind KIND -- COMMAND...')
-    else: a.key = a.key or os.path.basename(cmd[0]); sys.exit(run(a, cmd))
+    elif a.do == 'run' and not cmd: sys.exit('nothing to run: heavy run --kind KIND -- COMMAND...')
+    else:
+        a.key = a.key or (os.path.basename(cmd[0]) if cmd else ''); up = inside(a.pid or (os.getppid() if a.do == 'take' else os.getpid()))
+        if up and guess(a.key if a.key.startswith(a.kind) else f'{a.kind} {a.key}', a.kind, a.gb, sizes())[0] <= up['need']:
+            print(f'[heavy] part of {up["key"]}, going along with its turn', file=sys.stderr, flush=True)
+            if a.do == 'run': os.execvp(cmd[0], cmd)
+        elif a.do == 'take': take(a, a.pid or os.getppid(), parent=up)
+        else: sys.exit(run(a, cmd, up))

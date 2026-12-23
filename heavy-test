@@ -1,59 +1,209 @@
 #!/usr/bin/env python3
-"""Tests for heavy. Uses its own folder, never the real queue. About 40 s, under 2 GB.   heavy-test"""
-import importlib.machinery, importlib.util, os, signal, subprocess, sys, tempfile, time
-D = tempfile.mkdtemp(); os.environ['HEAVY_DIR'] = D; H = os.path.dirname(os.path.realpath(__file__)) + '/heavy'
+"""Tests for heavy. Uses its own folder, never the real queue. About 45 s, under 2 GB.   heavy-test [rules | real [g1 g2 ...]]"""
+import importlib.machinery, importlib.util, json, os, signal, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+sys.dont_write_bytecode = True; D = tempfile.mkdtemp(); os.environ['HEAVY_DIR'] = D; HERE = os.path.dirname(os.path.realpath(__file__)) + '/'; H = HERE + ('heavy' if os.path.exists(HERE + 'heavy') else 'heavy')
 l = importlib.machinery.SourceFileLoader('heavy', H); s = importlib.util.spec_from_loader('heavy', l); h = importlib.util.module_from_spec(s); l.exec_module(h)
-bad = 0
+bad = 0; part = sys.argv[1] if len(sys.argv) > 1 else 'all'; only = sys.argv[2:]
 def check(what, ok, more=''):
-    global bad; bad += not ok; print('PASS' if ok else 'FAIL', what, more)
-NOW = 1e6
-def t(kind, state='wait', need=None, now=0., ago=0, quick=None, id=None):
-    t.n += 1; return dict(id=id or f'{t.n:03d}', pid=1, kids=[], kind=kind, key=f'{kind}{t.n}', quick=kind in h.QUICK if quick is None else quick, restart=kind == 'blender', state=state, t0=NOW - ago, beat=NOW, start=NOW, now=now, peak=now, need=need or h.DEFAULT[kind])
+    global bad; bad += not ok; print('PASS' if ok else 'FAIL', what, more, flush=True)
+NOW = 1e6; h.TOTAL = 25.8; h.BASE[0] = 7.                                    # 16.8 GB to give out
+def t(kind, state='wait', need=None, now=0., ago=0, id=None, who=None, start=None, secs=60, key=None):
+    t.n += 1; return dict(id=id or f'{t.n:03d}', pid=1, kids=[], kind=kind, key=key or f'{kind}{t.n}', who=who or f's{t.n}', restart=kind == 'blender', state=state, t0=NOW - ago, beat=NOW, start=NOW - 30 if start is None else start, now=now, peak=now, need=need or h.DEFAULT[kind], secs=secs, held=0, why='')
 t.n = 0
-def go(me, T, free, zac=False): return h.decide(me, [*T, me], free, zac, NOW) is None
-R = lambda k, need, now=None: t(k, 'run', need, need if now is None else now)
-h.QUICK_SEEN[0] = 0
-check('a film scene starts on an empty Mac', go(t('blender'), [], 19))
-check('two film scenes run together', go(t('blender', need=5.5), [R('blender', 5.5)], 13.5))
-check('a third waits', not go(t('blender', need=1), [R('blender', 1), R('blender', 1)], 17))
-check('a job that has not grown yet still counts', not go(t('blender', need=7), [R('blender', 12, 0)], 19))
-check('picture beside two film scenes', go(t('small'), [R('blender', 5.5), R('blender', 5.5)], 8))
-h.QUICK_SEEN[0] = NOW - 60
-check('second film scene leaves space for a picture', not go(t('blender', need=5.5), [R('blender', 5.5)], 10) and go(t('blender', need=5.5), [R('blender', 5.5)], 13))
-check('nothing beside the full world, however free the Mac looks', not go(t('blender', need=3.9), [R('world', 19.8)], 18))
-check('the full world never beside a picture', not go(t('world', need=3), [R('small', 3)], 19))
-check('the full world runs alone although it is bigger than the space', go(t('world'), [], 18))
-W = t('world', ago=200); w2 = t('world', ago=60)
-check('pictures pass a new waiting world', go(t('small'), [R('blender', 6), w2], 13))
-check('film does not pass a world that waited its turn', not go(t('blender', need=5), [R('blender', 6), W], 13))
-check('pictures pass it while the film is in its way', go(t('small'), [R('blender', 6), W], 13))
-check('but not once only pictures are in its way', not go(t('small'), [R('small', 3), W], 16))
-check('nothing starts while Zac plays', not go(t('small'), [], 20, True))
-check('quick before long', not go(t('blender', ago=50), [t('small')], 19))
-z = t('small'); z['beat'] = NOW - 60
-check('a frozen waiting job blocks nobody', go(t('blender'), [z], 19))
+def go(me, T, free=20, zac=False): return h.decide(me, [*T, me], free, zac, NOW) is None
+R = lambda k, need, now=None, **a: t(k, 'run', need, need if now is None else now, **a)
 
-# real programs, small numbers
-hog = lambda mb, sec: [sys.executable, '-c', f'import time;b=bytearray(b"x")*({mb}*1000000);time.sleep({sec})']
-def start(*a, mb=300, sec=3): return subprocess.Popen([H, 'run', *a, '--', *hog(mb, sec)], stderr=subprocess.PIPE, text=True)
-p = start('--kind', 'other', '--key', 'a', mb=700, sec=5); time.sleep(4); st = subprocess.run([H, 'status'], capture_output=True, text=True).stdout; p.wait()
-check('measures the real size', ' 0.7 GB' in st, st.splitlines()[1].strip() if len(st.splitlines()) > 1 else st)
-check('learns it for next time', h.read(D + '/peaks.json', {}).get('other a') == [.7], str(h.read(D + '/peaks.json', {})))
-t0 = time.time(); q = [start('--kind', 'small', '--key', f'q{i}', '--gb', '.4', mb=100, sec=3) for i in range(4)]; [x.wait() for x in q]; e = time.time() - t0
-check('four pictures go two at a time', 6 <= e < 12, f'{e:.0f}s')
-p = start('--kind', 'blender', '--key', 'k', '--gb', '1', sec=30); time.sleep(3); p.send_signal(signal.SIGKILL); time.sleep(3)
-with h.locked(): T = h.tickets()
-check('killed launcher: its program still counts', len(T) == 1 and T[0]['now'] > .2, str([(x['key'], x['now']) for x in T]))
-for x in T:
-    for c in x['kids']: os.kill(c, 9)
-time.sleep(.5)
-with h.locked(): T = h.tickets()
-check('and is forgotten once that ends', not T)
-p = start('--kind', 'blender', '--key', 'r', '--gb', '1', '--restart', sec=4); time.sleep(2.5)
-with h.locked(): h.stop(h.tickets()[0], 'test')
-code = p.wait(); err = p.stderr.read(); check('a stopped job runs again and finishes', code == 0 and 'queues again' in err, f'exit {code}')
-p = subprocess.Popen(['/bin/zsh', '-c', f'{H} take --kind small --key s --pid $$ && sleep 1'], stderr=subprocess.PIPE); check('shell scripts can take a turn', p.wait() == 0)
-p = subprocess.Popen(['/bin/zsh', '-c', f'{H} take --kind headless --key z --pid $$; {sys.executable} -c "b=bytearray(b\'x\')*600000000;import time;time.sleep(4)"; true'], stderr=subprocess.PIPE); p.wait(); time.sleep(2.5)
-check('and their size is learned too', h.read(D + '/peaks.json', {}).get('headless z') == [.6], str(h.read(D + '/peaks.json', {}).get('headless z')))
-p = subprocess.run([H, 'run', '--kind', 'other', '--', '/bin/sh', '-c', 'exit 7'], capture_output=True); check('passes the exit code on', p.returncode == 7, str(p.returncode))
+if part in ('all', 'rules'):
+    # ---- what heavy already did
+    check('a film scene starts on an empty Mac', go(t('blender'), []))
+    check('two film scenes run together', go(t('blender', need=5.5), [R('blender', 5.5)], 15))
+    check('a third waits', not go(t('blender', need=1), [R('blender', 1), R('blender', 1)]))
+    check('a job that has not grown yet still counts', not go(t('blender', need=7), [R('blender', 12, 0)]))
+    check('a picture beside two film scenes', go(t('small'), [R('blender', 5.5), R('blender', 5.5)], 8))
+    check('nothing beside the full world, however free the Mac looks', not go(t('blender', need=3.9), [R('world', 19.8)], 18))
+    check('the full world never beside a picture', not go(t('world', need=3), [R('small', 3)]))
+    check('the full world runs alone although it is bigger than the space', go(t('world', need=19.8), [], 18))
+    check('nothing starts while Zac plays', not go(t('small'), [], 20, True))
+    z = t('blender', need=16, ago=9000); z['beat'] = NOW - 60
+    check('a frozen waiting job blocks nobody', go(t('blender'), [z]))
+    h.DISK[0] = 15.8; check('nearly no disk: nothing new beside a running job, but the Mac never stands still', not go(t('small', need=1), [R('blender', 5)]) and go(t('small', need=1), [])); h.DISK[0] = 99.
+    # ---- sizes
+    S = {'small creed small 1600x900 test/bay': [[9.7, 90], [9.2, 70]], 'small creed small 1600x900 test/inl': [[11.8, 110]], 'blender film worlds/s12/scene.py qall': [[10.4, 200]], 'blender film worlds/s14/scene.py peek': [[4.2, 15]]}
+    check('a new place counts like its neighbours, not 3.5', h.guess('small creed small 1600x900 test/new', 'small', None, S)[0] >= 11.8)
+    check('a new film shot counts like its scene', h.guess('blender film worlds/s12/scene.py vall', 'blender', None, S)[0] >= 10.4)
+    check('a peek counts like peeks', h.guess('blender film worlds/s20/scene.py peek', 'blender', None, S)[0] < 5)
+    check('a known name uses its own size', h.guess('small creed small 1600x900 test/bay', 'small', 3.5, S)[:1] == (10.4,))
+    check('a stranger uses what its caller says, else the default', h.guess('other thing', 'other', 2.5, S)[0] == 2.5 and h.guess('other thing', 'other', None, S)[0] == 4)
+    j = R('blender', 11.7, 6.5, start=NOW - 100); j['peak'] = 6.5; k = {**j, 'sure': True}; n = {**j, 'start': NOW - 20}; big = {**k, 'now': 16.}
+    check('a guess that was too big comes down once the job has settled', 6.5 < h.grown(j, NOW) < 8 and h.grown(k, NOW) == 11.7 and h.grown(n, NOW) == 11.7)
+    check('a job past its booking takes the bigger number', h.grown(big, NOW) == 16)
+    # ---- what went wrong in the replay of 01:52-03:50
+    O = {'headless creed headless World': [[19.7, 236]]}; O2 = {**O, 'headless creed headless world a': [[.2, 5], [.2, 6]], 'headless creed headless world b': [[3.9, 8]]}
+    check('one odd reading never counts for more than twice the usual', h.guess('headless creed headless x', 'headless', None, O)[0] <= 10.7)
+    check('a bad reading alone never holds a job up', h.middling('headless creed headless x', 'headless', None, O) == 5)
+    check('an odd one out is ignored', h.guess('headless creed headless x', 'headless', None, O2)[0] < 5)
+    g = t('small', need=12.6, ago=h.LIMIT + h.EASE + 5); g.update(big=12.6, low=5., sure=False); f0 = [R('blender', 8.1)]
+    check('a big guess that holds everybody up comes down to the middle', go(g, f0) and g['need'] == 5)
+    g = t('small', need=12.6, ago=h.LIMIT + h.EASE + 5); g.update(big=12.6, low=5., sure=True)
+    check('a measured size never does', not go(g, f0) and g['need'] == 12.6)
+    w = t('blender', need=12, ago=h.LIMIT + 60)
+    check('a job done before the first in line can start may pass', go(t('other', need=4, secs=20), [R('blender', 8, secs=300), w]) and not go(t('other', need=6, secs=400), [R('blender', 8, secs=300), w]))
+    w = t('blender', need=12, ago=h.LIMIT + h.BRIEF + 60)
+    check('but not for ever', not go(t('other', need=6, secs=20), [R('blender', 8, secs=300), w]))
+    a = R('blender', 5, start=NOW - 9); a['stops'] = 1; b = R('blender', 5, start=NOW - 90); c = R('blender', 5, start=NOW - 5); c['stops'] = 2
+    check('when memory runs out the newest stops, but not the same one again and again', h.stoppable([a, b, c]) == [b, a])
+    tl = lambda gb, **k: t('tool', need=gb, **k); rt = lambda gb, now: R('tool', gb, now)
+    check('small tools share their own lane, however full the big jobs are', go(tl(2), [R('blender', 12), R('small', 8), rt(2, 2)]) and not go(tl(2), [rt(3, 3), rt(3.4, 3.4)]))
+    check('a tool counts at what it uses, not at its guess', go(tl(2), [rt(4, 1), rt(4, 1)]))
+    check('big jobs leave room for the lane while tools are about', not go(t('blender', need=13), [rt(1, 1)]) and go(t('blender', need=13), []) and go(t('blender', need=9), [rt(1, 1)]))
+    # ---- everybody gets a turn (Zac, 23 Dec)
+    W = t('blender', need=14, ago=h.LIMIT + 60); w2 = t('blender', need=14, ago=60)
+    check('small ones may pass a big one that has just come', go(t('small'), [R('blender', 6), w2]))
+    check('but not one past the limit', not go(t('small'), [R('blender', 6), W]))
+    check('one that fits beside the held job may still go', go(t('other', need=2), [R('blender', 6, start=NOW - 400), W]))
+    check('and only as many as leave its space', not go(t('other', need=2), [R('blender', 6, start=NOW - 400), R('other', 2, start=NOW - 5), W]))
+    check('a held job may use half the margin', go(t('blender', need=10.6, ago=h.LIMIT + 9), [R('other', 7)]) and not go(t('blender', need=10.6), [R('other', 7)]))
+    G = t('world', need=22, ago=h.LIMIT + 60)
+    check('too big for everything: the Mac empties for it', not go(t('small', need=1), [R('blender', 6), G]) and go(G, []))
+    h.SHARE.clear(); h.credit('greedy', 500, NOW); h.credit('modest', 5, NOW); a = t('blender', who='greedy', need=9, ago=100); b = t('blender', who='modest', need=9, ago=10)
+    check('the session that used least goes first', not go(a, [b]) and go(b, [a]))
+    h.SHARE['greedy']['turn'] = NOW - 10; Q = [t('blender', who='greedy', need=9, ago=900 - i) for i in range(6)]; o = t('blender', who='modest', need=9, ago=h.LIMIT + 1)
+    check('six old jobs of one session do not go before another\'s one', h.line([*Q, o], NOW)[0] is o and sum(x['held'] > 0 for x in Q) == 0)
+    h.SHARE.clear(); q = t('other', who='a', ago=20); old = t('blender', who='a', ago=500); h.started(q, [q, old], NOW)
+    check('a session\'s own quick job does not reset the clock of its old one', not h.SHARE and h.line([old], NOW)[0]['held'] > 0)
+    h.SHARE.clear(); T = [R('blender', 10, start=NOW - 30, secs=90), t('blender', need=12, id='x', ago=20), t('small', need=12, id='y', ago=10)]; f = h.forecast(T, NOW)
+    check('every waiting job is told a rough time', set(f) == {'x', 'y'} and 55 <= f['x'] <= 65 and f['y'] > f['x'], str({k: round(v) for k, v in f.items()}))
+
+    # ---- Zac is at the Mac (23 Dec): everything goes on, a bit more memory stays free
+    h.ZAC[0] = True; check('while Zac uses the Mac two jobs still run, but more memory stays free for him', go(t('blender', need=7), [R('blender', 7)]) and not go(t('blender', need=9), [R('blender', 7)])); h.ZAC[0] = False
+    check('and it is used again when he is gone', go(t('blender', need=9), [R('blender', 7)]))
+    # ---- a job that starts a bigger one: the parent only waits, so neither blocks the other
+    P = R('tool', 1.8, .2, id='p1'); P2 = R('other', 3, .2, id='p2'); c = t('world', need=18); c['in'] = 'p1'; c2 = t('world', need=18); c2['in'] = 'p2'
+    check('a big job started by a small one is not blocked by its own parent', go(c, [P]) and not go(t('world', need=18), [P]))
+    check('two such pairs take turns instead of waiting for each other', go(c, [P, P2, c2]) and not go(c2, [P, P2, dict(c, state='run', now=18, start=NOW - 5)]))
+    check('nor by a held job, which waits for that parent', go(c, [P, t('blender', need=16, ago=h.LIMIT + 60)]))
+    # ---- the Mac slept for five hours: everybody's last sign of life is old, nothing breaks, the order stays
+    T = [t('blender', need=9, ago=18000 + i) for i in range(4)]; [x.update(beat=NOW - 17990) for x in T[:-1]]; T[-1]['beat'] = NOW
+    check('after a sleep the first to wake can go, and nothing crashes', h.decide(T[-1], T, 26, False, NOW) is None and h.forecast(T, NOW))
+    # ---- nobody waits in a circle (23 Dec 01:38, six minutes of nothing with 12 GB free: A waited for the quick lane, the quick job for B, B for A)
+    import random; rnd = random.Random(1); jam = lost = 0
+    for _ in range(3000):
+        h.SHARE.clear(); T = [t(rnd.choice(('small', 'blender', 'other', 'headless', 'world')), rnd.choice(('wait', 'wait', 'run')), rnd.choice((1, 3.5, 5.5, 8, 11, 14, 22)), ago=rnd.randint(0, 900), who=rnd.choice('abcd'), start=NOW - rnd.randint(1, 600)) for _ in range(rnd.randint(1, 8))]
+        T = [dict(x, now=x['need']) if x['state'] == 'run' else x for x in T]; why = {x['id']: h.decide(x, T, 26, False, NOW) for x in T if x['state'] == 'wait'}
+        jam += any(w and w.endswith('is just ahead') for w in why.values()) and all(why.values()); first = h.line(T, NOW)
+        lost += bool(first) and not h.blocked(first[0], T, 26) and why[first[0]['id']] is not None
+    check('3000 random queues: never "just ahead" while nobody goes, and the first in line always goes when it fits', not jam and not lost, f'{jam} {lost}')
+    # ---- a small pretend Mac: (session, kind, GB, seconds, arrives), one second at a time
+    def play(jobs, end=20000):
+        h.SHARE.clear(); T = []; todo = sorted(jobs, key=lambda j: j[4]); out = []; at = 0
+        while (todo or T) and at < end:
+            while todo and todo[0][4] <= at: w, k, gb, sec, a = todo.pop(0); T.append(dict(t(k, need=gb, who=w, secs=sec), t0=NOW + at, sure=True))
+            for x in [x for x in T if x['state'] == 'run' and NOW + at - x['start'] >= x['secs']]: T.remove(x); h.credit(x['who'], x['need'] * x['secs'] / 60, NOW + at)
+            for x in T: x['beat'] = NOW + at
+            for x in [x for x in T if x['state'] == 'wait']:
+                if h.decide(x, T, 26, False, NOW + at) is None: h.started(x, T, NOW + at); x.update(state='run', start=NOW + at, now=x['need']); out.append((x['who'], x['need'], at - (x['t0'] - NOW)))
+            assert sum(x['need'] for x in T if x['state'] == 'run') <= h.most() + h.MARGIN / 2 + .01 or sum(x['state'] == 'run' for x in T) == 1, 'over-booked'
+            at += 1
+        return out, at
+    out, _ = play([('s', 'small', 4, 40, i * 15) for i in range(200)] + [('big', 'blender', 14, 100, 60)]); w = next(x[2] for x in out if x[0] == 'big')
+    check('200 small pictures in a row cannot keep one big job out', w <= h.LIMIT + 41, f'waited {w}s, limit {h.LIMIT}')
+    # (23 Dec 01:50-03:05, creed-beach: a 10.4 GB picture waited 75 min while film renders that came later went by one after another)
+    out, _ = play([('beach', 'small', 10.4, 180, 10), ('map', 'small', 11.5, 180, 600)] + [(f'film{i % 3}', 'blender', (7.6, 10.6, 11.2, 7, 8.1)[i % 5], 400, i * 130) for i in range(24)]); a, b = (next(x[2] for x in out if x[0] == n) for n in ('beach', 'map'))
+    check('big pictures get their turn between film renders', a <= h.LIMIT + 2 * 400 and b <= h.LIMIT + 3 * 400, f'waited {a:.0f}s and {b:.0f}s')
+    out, _ = play([('greedy', 'blender', 10, 120, 0)] * 25 + [(f'm{i}', 'blender', 10, 120, 30) for i in range(4)]); w = max(x[2] for x in out if x[0] != 'greedy')
+    check('one session with 25 jobs against four with one each: the four go first', w <= 5 * 120, f'longest of the four {w}s, of the greedy one {max(x[2] for x in out)}s')
+    out, _ = play([('s', 'small', 4, 40, i * 15) for i in range(200)] + [('b', 'blender', 6, 90, i * 60) for i in range(30)] + [('huge', 'world', 20, 200, 100)]); w = next(x[2] for x in out if x[0] == 'huge')
+    check('a job too big to fit beside anything gets the Mac to itself', w <= h.LIMIT + 91, f'waited {w}s')
+
+if part in ('all', 'real'):                                                  # real programs, small numbers, each group in its own folder, side by side
+    def env(**a): d = tempfile.mkdtemp(); return d, {**os.environ, 'HEAVY_DIR': d, 'HEAVY_WHO': 'test', 'HEAVY_DISK': '99', 'HEAVY_HERE': '0', **a}
+    hog = lambda mb, sec: [sys.executable, '-c', f'import time;b=bytearray(b"x")*({mb}*1000000);time.sleep({sec})']
+    def start(e, *a, mb=200, sec=3): return subprocess.Popen([H, 'run', *a, '--', *hog(mb, sec)], stderr=subprocess.PIPE, text=True, env=e)
+    J = lambda d, f: json.load(open(f'{d}/{f}')) if os.path.exists(f'{d}/{f}') else {}
+    T = lambda d: [x for x in (J(d, 'tickets/' + f) for f in (os.listdir(d + '/tickets') if os.path.isdir(d + '/tickets') else []) if f.endswith('.json')) if x]
+    st = lambda e: subprocess.run([H, 'status'], capture_output=True, text=True, env=e).stdout
+    def until(f, sec=15):                                                    # (a busy Mac is slow: wait for it to become true instead of trusting a fixed pause)
+        t0 = time.time()
+        while time.time() - t0 < sec:
+            x = f()
+            if x: return x
+            time.sleep(.3)
+        return f()
+    def g1():
+        d, e = env(); p = start(e, '--kind', 'other', '--key', 'a', mb=700, sec=12); until(lambda: ' 0.7 GB' in st(e), 11); s = st(e); p.wait()
+        check('measures the real size', ' 0.7 GB' in s, s.splitlines()[1].strip() if len(s.splitlines()) > 1 else s); check('learns it for next time', J(d, 'sizes.json').get('other a', [[0]])[0][0] == .7 and J(d, 'peaks.json').get('other a') == [.7])
+        p = subprocess.run([H, 'run', '--kind', 'other', '--', '/bin/sh', '-c', 'exit 7'], capture_output=True, env=e); check('passes the exit code on', p.returncode == 7, str(p.returncode))
+    def g2():
+        d, e = env(); t0 = time.time(); q = [start(e, '--kind', 'small', '--key', f'q{i}', '--gb', '.4', mb=100, sec=3) for i in range(4)]; time.sleep(2); s = st(e); [x.wait() for x in q]; n = time.time() - t0
+        check('four pictures go two at a time', 6 <= n < 14, f'{n:.0f}s'); check('status gives place and time', ' 1. waits' in s and ' 2. waits' in s and s.count(' to go') + s.count('no time known') == 2, '\n' + s)
+    def g3():
+        d, e = env(); p = start(e, '--kind', 'blender', '--key', 'k', '--gb', '1', sec=30); time.sleep(4); p.send_signal(signal.SIGKILL); time.sleep(3); s = st(e); x = T(d)
+        check('killed launcher: its program still counts', len(x) == 1 and x[0]['now'] > .15, str([(y['key'], y['now']) for y in x]))
+        for y in x: [os.kill(c, 9) for c in y['kids']]
+        time.sleep(.5); check('and is forgotten once that ends', 'nothing heavy' in st(e))
+    def g4():
+        d, e = env(); p = start(e, '--kind', 'blender', '--key', 'r', '--gb', '1', '--restart', sec=5); time.sleep(3); x = T(d)[0]; x['stopped'] = 'test'; json.dump(x, open(f'{d}/tickets/{x["id"]}.json', 'w')); [os.kill(c, signal.SIGTERM) for c in x['kids'] if h.alive(c)]
+        code = p.wait(); err = p.stderr.read(); check('a stopped job runs again and finishes', code == 0 and 'queues again' in err, f'exit {code}'); check('a stopped half-run teaches nothing', len(J(d, 'sizes.json').get('blender r', [])) == 1, str(J(d, 'sizes.json')))
+    def g5():
+        d, e = env(); p = subprocess.Popen(['/bin/zsh', '-c', f'{H} take --kind headless --key z --pid $$; {sys.executable} -c "b=bytearray(b\'x\')*600000000;import time;time.sleep(5)"; true'], stderr=subprocess.PIPE, env=e); p.wait(); time.sleep(3)
+        check('shell scripts can take a turn, and their size is learned', J(d, 'peaks.json').get('headless z') == [.6], str(J(d, 'peaks.json')))
+    def g6():                                                                # the 01:50 accident: the turn-taker dies while waiting and the script carries on
+        d, e = env(); a = start(e, '--kind', 'blender', '--key', 'big', '--gb', '60', mb=50, sec=36); time.sleep(3)
+        p = subprocess.Popen(['/bin/zsh', '-c', f'{H} take --kind small --key s --gb 9 --pid $$ || {sys.executable} -c "b=bytearray(b\'x\')*700000000;import time;time.sleep(33)"; true'], stderr=subprocess.DEVNULL, env=e); time.sleep(3)
+        x = [y for y in T(d) if y['key'] == 'small s']; c = subprocess.run(['/usr/bin/pgrep', '-P', str(p.pid)], capture_output=True, text=True).stdout.split(); [os.kill(int(q), 9) for q in c]; until(lambda: any(y['key'] == 'small s' and y['state'] == 'run' for y in T(d)), 32); y = [y for y in T(d) if y['key'] == 'small s']
+        check('a program that started without its turn is counted', bool(x) and x[0]['state'] == 'wait' and bool(y) and y[0]['state'] == 'run' and y[0]['now'] > .6, str([(q['state'], q['now']) for q in y])); a.kill(); p.wait()
+        for q in T(d): [os.kill(c, 9) for c in q['kids'] if h.alive(c)]
+    def g7():
+        d, e = env(); a = start(e, '--kind', 'other', '--key', 'k1', '--gb', '1', mb=50, sec=12); time.sleep(3); k = subprocess.run(['/usr/bin/pgrep', '-f', H + ' keeper'], capture_output=True, text=True).stdout.split()
+        mine = [int(q) for q in k if f'HEAVY_DIR={d}' in subprocess.run(['/bin/ps', '-Eww', '-o', 'command=', '-p', q], capture_output=True, text=True).stdout]; [os.kill(q, 9) for q in mine]; b = start(e, '--kind', 'other', '--key', 'k2', '--gb', '.5', mb=300, sec=6); time.sleep(5); s = st(e); a.wait(); code = b.wait()
+        check('a killed keeper is replaced and measuring goes on', len(mine) == 1 and code == 0 and J(d, 'sizes.json').get('other k2', [[0]])[0][0] == .3, f'{len(mine)} killed, {J(d, "sizes.json").get("other k2")}')
+    def g8():
+        d, e = env(); os.makedirs(d + '/tickets'); open(d + '/tickets/broken.json', 'w').write('{half a'); open(d + '/sizes.json', 'w').write(''); open(d + '/share.json', 'w').write('nonsense'); open(d + '/peaks.json', 'w').write('{"other o": [0.2]}')
+        old = dict(id='1-1', pid=os.getpid(), kids=[], kind='other', key='other old', quick=False, restart=False, state='wait', t0=time.time(), beat=time.time(), start=0, now=0., peak=0., need=1., why=''); json.dump(old, open(d + '/tickets/1-1.json', 'w'))
+        p = start(e, '--kind', 'other', '--key', 'o', mb=50, sec=1); check('broken files and tickets of the older heavy do no harm', p.wait(60) == 0, p.stderr.read()[-200:] if p.returncode else ''); time.sleep(3); x = [f for f in os.listdir(d + '/tickets') if f.startswith('1-1')]
+        q = J(d, 'tickets/1-1.json').get('kids', []); check('the keeper never counts itself as part of a job', not any('keeper' in subprocess.run(['/bin/ps', '-ww', '-o', 'command=', '-p', str(c)], capture_output=True, text=True).stdout for c in q)); [os.remove(d + '/tickets/' + f) for f in x]
+    def g9():
+        d, e = env(); a = start(e, '--kind', 'blender', '--key', 'big', '--gb', '60', mb=50, sec=14); time.sleep(2.5)
+        p = subprocess.Popen(['/bin/zsh', '-c', f'for n in 1 2 3; do {H} take --kind small --key s --gb 9 --pid $$ && break; done; true'], stderr=subprocess.DEVNULL, env=e); time.sleep(3)
+        x = [y for y in T(d) if y['key'] == 'small s']; c = subprocess.run(['/usr/bin/pgrep', '-P', str(p.pid)], capture_output=True, text=True).stdout.split(); [os.kill(int(q), 9) for q in c]; time.sleep(3); y = [y for y in T(d) if y['key'] == 'small s']
+        check('a killed turn-taker that asks again keeps its place', len(y) == 1 and bool(x) and y[0]['t0'] == x[0]['t0'] and y[0]['id'] != x[0]['id']); p.kill(); a.kill(); [os.kill(q, 9) for z in T(d) for q in [z['pid'], *z['kids']] if h.alive(q)]
+    def g10():
+        d, e = env(); os.makedirs(d + '/tickets'); os.chmod(d + '/tickets', 0o555); os.chmod(d, 0o555); p = subprocess.run([H, 'run', '--kind', 'other', '--key', 'nodisk', '--', '/bin/sh', '-c', 'echo worked; exit 3'], capture_output=True, text=True, env=e, timeout=40)
+        check('nothing can be written: the work still runs', p.returncode == 3 and 'worked' in p.stdout, p.stderr.strip()[:90]); os.chmod(d, 0o755); os.chmod(d + '/tickets', 0o755)
+    def g11():
+        d, e = env(); a = start(e, '--kind', 'other', '--key', 'ice', '--gb', '1', mb=50, sec=6); k = until(lambda: T(d) and T(d)[0]['kids']); [os.kill(c, signal.SIGSTOP) for c in k]; until(lambda: 'PAUSED' in st(e)); s = st(e); [os.kill(c, signal.SIGCONT) for c in k]
+        check('a paused program is shown as paused, and carries on after', 'PAUSED' in s and a.wait(30) == 0)
+    def g12():
+        d, e = env(); w = subprocess.Popen([sys.executable, '-c', 'import time\nb=bytearray(b"x")*1700000000\nt=time.time()\nwhile time.time()-t<20: pass']); a = start(e, '--kind', 'other', '--key', 'o', '--gb', '1', mb=50, sec=16); until(lambda: '1.7 GB' in st(e)); s = st(e); w.kill(); a.kill(); [os.kill(c, 9) for x in T(d) for c in x['kids'] if h.alive(c)]
+        check('a big program outside the queue is named', 'outside the queue: ' in s and '1.7 GB' in s, s.splitlines()[-1] if s else '')
+    def g13():                                                               # a job that starts another job from inside its own turn must not wait for itself
+        d, e = env(); t0 = time.time(); p = start(e, '--kind', 'other', '--key', 'side', '--gb', '1', mb=50, sec=1); p.wait()
+        p = subprocess.run([H, 'run', '--kind', 'world', '--key', 'outer', '--gb', '60', '--', '/bin/zsh', '-c', f'{H} run --kind small --key inner --gb 9 -- /bin/sh -c "echo in; exit 4"; a=$?; {H} take --kind small --key t --gb 9 --pid $$; echo took; exit $a'], capture_output=True, text=True, env=e, timeout=60)
+        check('a job inside a job goes along with its turn', p.returncode == 4 and p.stdout.split() == ['in', 'took'] and p.stderr.count('going along') == 2, p.stderr[-160:].replace(chr(10), ' ') if p.returncode != 4 else '')
+    def g14():
+        d, e = env(HEAVY_DISK='15'); a = start(e, '--kind', 'other', '--key', 'd1', '--gb', '.3', mb=50, sec=6); until(lambda: any(x['state'] == 'run' for x in T(d))); b = start(e, '--kind', 'other', '--key', 'd2', '--gb', '.3', mb=50, sec=1); time.sleep(2.5); s = st(e)
+        check('full disk: the second waits, then still gets its turn', 'of disk left' in s and a.wait(30) == 0 and b.wait(30) == 0, s if 'of disk left' not in s else '')
+    def g15():
+        d, e = env(); t0 = time.time(); q = [start(e, '--kind', 'tool', '--key', f'creed eye{i}', mb=60, sec=2) for i in range(6)]; time.sleep(2); s = st(e); c = [x.wait(60) for x in q]
+        check('six small tools go through their lane together', c == [0] * 6 and s.count('  running ') >= 3 and time.time() - t0 < 25, f'{time.time() - t0:.0f}s')
+    def g16():                                                               # a small job that starts a bigger one: the bigger one gets its own ticket, and its memory counts once
+        d, e = env(); p = subprocess.Popen([H, 'run', '--kind', 'other', '--key', 'outer', '--gb', '1', '--', '/bin/zsh', '-c', f'{H} run --kind blender --key inner --gb 6 -- {sys.executable} -c "b=bytearray(b\'x\')*600000000;import time;time.sleep(6)"'], stderr=subprocess.PIPE, text=True, env=e)
+        x = until(lambda: [y for y in T(d) if y['key'] == 'blender inner' and y['now'] > .55] and T(d)); o = [y for y in x or [] if y['key'] == 'other outer']; c = p.wait(30)
+        check('a bigger job inside a small one: own ticket, counted once, no deadlock', c == 0 and len(x or []) == 2 and bool(o) and o[0]['now'] < .2, str([(y['key'], y['now']) for y in x or []]))
+    def g17():                                                               # the emergency brake: a job that is stopped says why, and its session is told to make it smaller
+        d, e = env(); p = start(e, '--kind', 'other', '--key', 'huge', '--gb', '1', mb=60, sec=20); x = until(lambda: [y for y in T(d) if y['state'] == 'run' and y['kids']]); h.DIR, was = d + '/', h.DIR
+        with h.locked(): h.stop(h.read(f'{d}/tickets/{x[0]["id"]}.json', None), 'emergency brake: test')
+        h.DIR = was; c = p.wait(20); err = p.stderr.read(); check('a braked job ends with 75 and the reason', c == 75 and 'emergency brake' in err and 'emergency' in open(f'{d}/stopped/{x[0]["pid"]}').read(), f'{c}')
+    def g18():                                                               # the small tools' hook (heavy_tool.py): free the first time, its own turn once it is known to be big, never in the way
+        d, e = env(); s = tempfile.mkdtemp(); hook = next(f for f in (HERE + 'heavy_tool.py', os.path.expanduser('~/scripts/heavy_tool.py')) if os.path.exists(f))
+        open(s + '/sitecustomize.py', 'w').write(f'exec(compile(open({hook!r}).read(), "hook", "exec"), {{"__name__": "heavy_tool"}})'); open(s + '/big.py', 'w').write('b=bytearray(b"x")*900000000\nimport time;time.sleep(5);print("ok")')
+        e = {k: v for k, v in {**e, 'PYTHONPATH': s, 'HEAVY': H}.items() if k != 'HEAVY_TURN'}; go = lambda **a: subprocess.Popen([sys.executable, s + '/big.py'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**e, **a})
+        a = go(); o = a.communicate()[0]; k = [*J(d, 'tools.json').values()]; check('a big tool is noticed the first time', o == 'ok\n' and k == [[.9]] and not T(d), str(k))
+        b = go(); x = until(lambda: [y for y in T(d) if y['kind'] == 'tool' and y['now'] > .8], 8); o = b.communicate()[0]; check('after that it takes a turn and is measured', o == 'ok\n' and bool(x), str([(y['key'], y['now']) for y in T(d)]))
+        c = go(HEAVY='/nonexistent'); check('with a broken queue it simply runs', c.communicate()[0] == 'ok\n')
+    with ThreadPoolExecutor(5) as x:
+        for r in [x.submit(g) for g in (g6, g7, g9, g1, g2, g3, g4, g5, g8, g10, g11, g12, g13, g14, g15, g16, g17, g18) if not only or g.__name__ in only]:
+            try: r.result()
+            except Exception as err: check('test crashed', False, repr(err))
 print('ALL PASS' if not bad else f'{bad} FAILED'); sys.exit(bool(bad))

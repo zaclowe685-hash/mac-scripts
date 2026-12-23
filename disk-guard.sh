@@ -9,8 +9,8 @@
 # Log: ~/Library/Logs/disk-guard.log
 
 WARN_GB=40
-PAUSE_GB=15
-RESUME_GB=25
+PAUSE_GB=10   # (23 Dec 2026: 15 -> 10. The queue already stops starting things at 16.5 GB and stops a render at 15.8; freezing is the last resort, a frozen program keeps its memory)
+RESUME_GB=14
 HEAVY='Blender|Godot|UnrealEditor|ShaderCompileWorker'
 STATE="$HOME/Library/Application Support/disk-guard"
 LOG="$HOME/Library/Logs/disk-guard.log"
