@@ -6,6 +6,7 @@ Every heavy program asks here first. It starts the moment its memory really fits
     heavy run  --kind blender [--key NAME] [--gb N] [--restart] -- COMMAND...   run it when it fits (--restart: may be stopped and run again)
     heavy take --kind small --key NAME --pid $$     for shell scripts: returns when it's your turn; given back by itself when that pid ends
     heavy status                                    who is running, who is waiting, their place, why, and roughly how long
+    heavy first [NAME] [--off]                      ONLY when Zac says "jump the queue": this chat's jobs (or the chat whose waiting job has NAME in it) go first for 30 minutes
 
 How it decides
   room     the Mac's memory, minus everything else that's open, minus what every running job needs, minus MARGIN; and never more than what is really free.
@@ -14,6 +15,8 @@ How it decides
   turns    the session (chat) that has used the least lately goes first. Anything that fits may start meanwhile, so memory isn't left idle.
   limit    the job that has been first in its session's line for LIMIT seconds is HELD: from then on nothing may start that could delay it. It goes as soon
            as the jobs that were already running end, and may use half the margin. A session with many jobs has one in line at a time, so it can't take everybody's turns.
+  first    "heavy first" (25 Dec, Zac: "jump the queue ... make easier if I want to do it again"): one chat at a time goes to the head of the line, and nothing may
+           start that could delay it. Nothing running is stopped, and it still waits until its memory fits.
   too big  something that never fits beside others runs alone; the limit gets it there too.
   Zac      while he plays, --restart jobs stop at once and nothing new starts. They carry on after. While he only uses the Mac (keys or mouse in the last
            HERE seconds, or a film playing) everything goes on at full speed, but EXTRA more memory stays free for him. (Measured 23 Dec: a render or ten busy
@@ -176,6 +179,11 @@ def blocked(w, T, free):
     r = room(T, free, w)
     if not run: return None if r >= min(w['need'], 11) else f'only {free:.0f} GB free and nothing here is using it: something else is'
     return None if r + (bonus() if w.get('held') else 0) >= w['need'] else f'needs {w["need"]:.1f} GB, {max(r, 0):.1f} to spare'
+FIRST = 1800                                                                 # seconds that "heavy first" lasts
+def vip(t, now): return SHARE.get(t['who'], {}).get('first', 0) > now
+def go_first(who, now, on=True):
+    for s in SHARE.values(): s.pop('first', None); s.pop('moved', None)       # one chat at a time: the newest wish counts
+    if on: credit(who, 0, now); SHARE[who].update(first=now + FIRST, moved=now)
 def line(T, now, small=None):
     """Everybody who waits, in order: held ones first, then the session that used least. Sets t['held'] = when it became held, or 0."""
     W = sorted((t for t in T if t['state'] == 'wait' and small in (None, tool(t))), key=lambda t: (t['t0'], t['id'])); first = {}; live = {}
@@ -184,10 +192,12 @@ def line(T, now, small=None):
     for t in W: t['held'] = 0; first.setdefault(t['who'], t)
     for t in first.values():
         big = t.get('big', t['need'])
-        h = max(t['t0'], SHARE.get(t['who'], {}).get('turn', 0)) + LIMIT; t['held'] = h if now >= h else 0
+        h = max(t['t0'], SHARE.get(t['who'], {}).get('turn', 0)) + LIMIT
+        if vip(t, now): h = min(h, max(t['t0'], SHARE[t['who']]['moved']))
+        t['held'] = h if now >= h else 0
         # A guess that keeps a job (and all behind it) waiting comes down to its family's middle size within EASE seconds (23 Dec replay: a picture booked at 12.6 GB used 3.2)
         t['need'] = round(max(t['low'], big - (big - t['low']) * max(0, now - h) / EASE), 1) if not t.get('sure', True) and t.get('low', big) < big else big
-    return sorted(W, key=lambda t: (0, t['held'], t['t0']) if t['held'] else (1, used(t['who'], now) + live.get(t['who'], 0), t['t0']))
+    return sorted(W, key=lambda t: (-1 if vip(t, now) else 0, t['held'], t['t0']) if t['held'] else (1, used(t['who'], now) + live.get(t['who'], 0), t['t0']))
 def harmless(me, w, T):
     """True if w could still start the moment the jobs that were running when it became held are gone, with me running too"""
     late = [t for t in T if t['state'] == 'run' and t['start'] > w['held']] + [me]
@@ -332,11 +342,12 @@ def inside(pid):
             if pid in own: return own[pid]
             pid = up.get(pid, 0)
     except Exception: pass                                                   # no queue yet, or it can't be read: an ordinary job
+def chat(): return os.environ.get('HEAVY_WHO') or os.environ.get('T3CODE_THREAD_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or os.getcwd()
 def take(a, pid, t0=None, stops=0, parent=None):
     try: os.remove(f'{DIR}stopped/{pid}')                                      # (an old note for a program that had this number before)
     except OSError: pass
     os.makedirs(DIR + 'tickets', exist_ok=True); now = time.time(); key = a.key if a.key and a.key.startswith(a.kind) else f'{a.kind} {a.key or "?"}'
-    who = os.environ.get('HEAVY_WHO') or os.environ.get('T3CODE_THREAD_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or os.getcwd()
+    who = chat()
     t = dict(id=f'{pid}-{int(now * 1000)}', pid=pid, kids=[], kind=a.kind, key=key, who=who, restart=a.restart, state='wait', t0=t0 or now, beat=now, start=0, now=0., peak=0., why='', held=0, stops=stops, **({'in': parent['id']} if parent else {}))
     t['need'], t['secs'], t['sure'] = guess(key, a.kind, a.gb, sizes()); t['big'] = t['need']; t['low'] = min(t['need'], middling(key, a.kind, a.gb, sizes())); told = None; t1 = now
     with locked():                                                           # asked before and the turn-taker was killed (T3 ends a chat's Python programs 2 minutes after its turn): keep the old place in line
@@ -388,15 +399,24 @@ def status():
     print(f'{max(room(T, f), 0):.0f} of {TOTAL:.0f} GB to give out (everything else holds {BASE[0]:.0f}), swap in use {swap():.1f} GB, disk {disk():.0f} GB free' + (', Zac is at the Mac (a bit more kept free for him)' if ZAC[0] else ', a little spill allowed' if spill_ok() else ''))
     for t in sorted((t for t in T if t['state'] == 'run'), key=lambda t: t['start']): print(f'  running  {t["key"]:46s} {t["now"]:5.1f} GB of {t["need"]:.1f}  {now - t["start"]:.0f}s of about {t["secs"]:.0f}' + (' PAUSED by something (disk full?)' if t.get('frozen') else ''))
     for i, t in enumerate(sorted(W, key=lambda t: eta.get(t['id'], 1e9)), 1):
-        print(f'  {i}. {"HELD  " if t["held"] else "waits "} {t["key"]:46s} {now - t["t0"]:.0f}s, ' + (f'about {eta[t["id"]] / 60:.0f} min to go' if t['id'] in eta else 'no time known') + f': {t["why"]}')
+        print(f'  {i}. {"FIRST " if vip(t, now) and t["held"] else "HELD  " if t["held"] else "waits "} {t["key"]:46s} {now - t["t0"]:.0f}s, ' + (f'about {eta[t["id"]] / 60:.0f} min to go' if t['id'] in eta else 'no time known') + f': {t["why"]}')
     for k, v in read(DIR + 'mac.json', {}).get('outside', {}).items(): print(f'  outside the queue: {k} {v:.1f} GB')
     if not T: print('  nothing heavy running or waiting')
 
+def first(name, off):
+    """Zac says: jump the queue"""
+    with locked():
+        now = time.time(); SHARE.clear(); SHARE.update(read(DIR + 'share.json', {})); W = [t for t in tickets() if t['state'] == 'wait']; hit = [t for t in W if name.lower() in t['key'].lower()] if name else []
+        if name and not off and len({t['who'] for t in hit}) != 1: sys.exit(f'{"several chats have" if hit else "nobody has"} a waiting job with "{name}" in its name. Waiting now: ' + ('; '.join(sorted({t['key'] for t in W})) or 'nothing'))
+        who = hit[0]['who'] if hit else chat(); go_first(who, now, not off); write(DIR + 'share.json', SHARE); n = [t['key'] for t in W if t['who'] == who]; log('FIRST', 'off' if off else who, *n[:1])
+    print('back to the ordinary order' if off else f'first in line for {FIRST // 60} minutes: {n[0] if n else "whatever this chat asks for next"}. What runs now may finish; it starts as soon as its memory fits.')
+
 if __name__ == '__main__':
     argv = sys.argv[1:]; cmd = argv[argv.index('--') + 1:] if '--' in argv else []; argv = argv[:argv.index('--')] if '--' in argv else argv
-    P = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); P.add_argument('do', choices=['run', 'take', 'status', 'keeper']); P.add_argument('--kind', default='other', choices=list(DEFAULT))
+    P = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); P.add_argument('do', choices=['run', 'take', 'status', 'keeper', 'first']); P.add_argument('name', nargs='?', default='', help='for first: part of the name of a waiting job'); P.add_argument('--off', action='store_true', help='first: back to the ordinary order'); P.add_argument('--kind', default='other', choices=list(DEFAULT))
     P.add_argument('--key', default=''); P.add_argument('--gb', type=float); P.add_argument('--pid', type=int); P.add_argument('--restart', action='store_true'); P.add_argument('--quick', action='store_true', help='(not needed any more)'); a = P.parse_args(argv)
     if a.do == 'status': status()
+    elif a.do == 'first': first(a.name, a.off)
     elif a.do == 'keeper': keeper()
     elif a.do == 'run' and not cmd: sys.exit('nothing to run: heavy run --kind KIND -- COMMAND...')
     else:
