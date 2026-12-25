@@ -400,7 +400,8 @@ def status():
     for t in sorted((t for t in T if t['state'] == 'run'), key=lambda t: t['start']): print(f'  running  {t["key"]:46s} {t["now"]:5.1f} GB of {t["need"]:.1f}  {now - t["start"]:.0f}s of about {t["secs"]:.0f}' + (' PAUSED by something (disk full?)' if t.get('frozen') else ''))
     for i, t in enumerate(sorted(W, key=lambda t: eta.get(t['id'], 1e9)), 1):
         print(f'  {i}. {"FIRST " if vip(t, now) and t["held"] else "HELD  " if t["held"] else "waits "} {t["key"]:46s} {now - t["t0"]:.0f}s, ' + (f'about {eta[t["id"]] / 60:.0f} min to go' if t['id'] in eta else 'no time known') + f': {t["why"]}')
-    for k, v in read(DIR + 'mac.json', {}).get('outside', {}).items(): print(f'  outside the queue: {k} {v:.1f} GB')
+    if zac_playing(): print('  Zac is playing: hold heavy work until he stops')
+    for k, v in z.get('outside', {}).items() if now - z.get('at', 0) < 30 else (): print(f'  outside the queue: {k} {v:.1f} GB')   # (nobody writes the note while the queue is empty: an old one showed a game he had closed, 25 Dec)
     if not T: print('  nothing heavy running or waiting')
 
 def first(name, off):
