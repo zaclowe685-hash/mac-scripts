@@ -11,8 +11,11 @@ LOG=~/Library/Logs/disk-tidy.log; T=$(mktemp -d); trap 'rm -rf $T' EXIT
 OWN=~/Library/Caches/squash_own; [[ $OWN -nt ~/scripts/squash_own.c ]] || cc -O2 -w -o $OWN ~/scripts/squash_own.c || exit 1
 free() { df -g /System/Volumes/Data | awk 'NR==2{print $4}'; }
 say() { echo "$(date '+%F %T') free=$(free)GB $*" | tee -a $LOG; }
-busy() { mkdir /tmp/disk-tidy.lock 2>/dev/null && { trap 'rm -rf $T; rmdir /tmp/disk-tidy.lock' EXIT; return 1; }; [[ -n $(find /tmp/disk-tidy.lock -maxdepth 0 -mmin +240) ]] && { rmdir /tmp/disk-tidy.lock; busy; return $?; }; return 0; }
-busy && { say "already running"; exit; }
+# one at a time (not in a function: there, zsh would run the EXIT trap as the function ends)
+LOCK=/tmp/disk-tidy.lock
+[[ -n $(find $LOCK -maxdepth 0 -mmin +240 2>/dev/null) ]] && rmdir $LOCK
+mkdir $LOCK 2>/dev/null || { say "already running"; exit; }
+trap 'rm -rf $T; rmdir $LOCK' EXIT
 
 squash() {   # squash DIR DAYS
   [[ -d $1 ]] || return; $OWN $1 $2 > $T/l; [[ -s $T/l ]] || return
