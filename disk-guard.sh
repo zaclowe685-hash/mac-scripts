@@ -32,7 +32,7 @@ resume_all() {
 # Weekly junk clean (added 2026-12-21): render leftovers older than a day, stale Chrome
 # code-sign copies, and the npm/brew/uv download caches. Never while a render is running.
 weekly_clean() {
-  pgrep -f "remotion|ffmpeg" >/dev/null && { log "weekly clean skipped: render running"; return; }
+  { pgrep -x ffmpeg || pgrep -f "^[^ ]*node .*remotion" } >/dev/null && { log "weekly clean skipped: render running"; return; }   # (25 Dec: "-f ffmpeg" also matched any chat's command that only mentions it)
   local T X before=$free_gb
   T=$(getconf DARWIN_USER_TEMP_DIR); X="${T%/T/}/X"
   find "$T" -maxdepth 1 -name 'remotion-*' -mtime +1 -exec rm -rf {} + 2>/dev/null
