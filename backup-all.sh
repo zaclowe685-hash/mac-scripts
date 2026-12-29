@@ -16,11 +16,13 @@ cd "$HOME" || exit 1
 
 # Every real project folder. Add new ones here (or let /new-project do it).
 PROJECTS=(
-  "dad-60-film"
+  "anvil"
+  "reel"
   "long-shot"
   "exam-lock"
   "creed"
   "voiceflow-pocket"
+  "voiceflow/dev/realvoice"   # his dictation recordings -> voiceflow-recordings, PRIVATE
   "gambit"
   "model-duel"
   "scenes"
