@@ -215,8 +215,14 @@ if part in ('all', 'real'):                                                  # r
         a = go(); o = a.communicate()[0]; k = [*J(d, 'tools.json').values()]; check('a big tool is noticed the first time', o == 'ok\n' and k == [[.9]] and not T(d), str(k))
         b = go(); x = until(lambda: [y for y in T(d) if y['kind'] == 'tool' and y['now'] > .8], 8); o = b.communicate()[0]; check('after that it takes a turn and is measured', o == 'ok\n' and bool(x), str([(y['key'], y['now']) for y in T(d)]))
         c = go(HEAVY='/nonexistent'); check('with a broken queue it simply runs', c.communicate()[0] == 'ok\n')
+    def g19():                                                               # his voice first: paused while he dictates, on again after, also when the keeper or VoiceFlow dies half way
+        d, e = env(HEAVY_GPU='all'); v = subprocess.Popen(['/bin/sleep', '60']); a = start(e, '--kind', 'other', '--key', 'film', '--gb', '1', mb=50, sec=9); k = until(lambda: [c for x in T(d) for c in x['kids']]); note = d + '/talking'
+        ice = lambda: all(map(h.frozen, k)); time.sleep(2); open(note, 'w').write(str(v.pid)); t0 = time.time(); x = until(ice, 5); s = time.time() - t0; os.remove(note); y = until(lambda: not ice(), 5)
+        check('dictating pauses a job, the end of it lets it go on', bool(x and y), f'{s:.2f}s')
+        open(note, 'w').write(str(v.pid)); x = until(ice, 5); q = subprocess.run(['/usr/sbin/lsof', '-t', d + '/keeper.lock'], capture_output=True, text=True).stdout.split(); [os.kill(int(p), 9) for p in q]; time.sleep(.3); z = ice(); v.kill(); v.wait()
+        subprocess.run(['/bin/sh', '-c', f'{H} keeper >/dev/null 2>&1 &'], env=e); y = until(lambda: not ice(), 5); check('a killed keeper and a closed VoiceFlow leave nothing paused', bool(x and z and y) and a.wait(30) == 0, f'{q}')
     with ThreadPoolExecutor(5) as x:
-        for r in [x.submit(g) for g in (g6, g7, g9, g1, g2, g3, g4, g5, g8, g10, g11, g12, g13, g14, g15, g16, g17, g18) if not only or g.__name__ in only]:
+        for r in [x.submit(g) for g in (g6, g7, g9, g1, g2, g3, g4, g5, g8, g10, g11, g12, g13, g14, g15, g16, g17, g18, g19) if not only or g.__name__ in only]:
             try: r.result()
             except Exception as err: check('test crashed', False, repr(err))
 print('ALL PASS' if not bad else f'{bad} FAILED'); sys.exit(bool(bad))

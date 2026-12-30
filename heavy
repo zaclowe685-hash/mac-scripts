@@ -21,6 +21,7 @@ How it decides
   Zac      while he plays, --restart jobs stop at once and nothing new starts. They carry on after. While he only uses the Mac (keys or mouse in the last
            HERE seconds, or a film playing) everything goes on at full speed, but EXTRA more memory stays free for him. (Measured 23 Dec: a render or ten busy
            cores don't make the screen late, macOS puts his apps first; running out of memory does. A lower priority only cost two thirds of the work.)
+  voice    while he dictates (VoiceFlow leaves a note), running jobs that use the graphics chip stand still, and go on by themselves once his text is in.
   guard    if memory still runs out or swap starts growing, the newest --restart job stops, gives its memory back and queues again.
   killed   ask again with the same --pid and --key and you keep your place.
   spill    a little is fine while Zac is away and the disk has ROOMY GB free (SPILL); otherwise MARGIN GB stay free.
@@ -29,7 +30,7 @@ How it decides
   strays   a program whose turn-taker died and that started anyway is counted as running.
 If this file breaks, callers must carry on without it (godot.sh does). State: ~/.heavy (log, sizes.json, share.json, tickets/). Used by
 ~/creed/tools/godot.sh, ~/dad-60-film/worlds/blend.py and ~/scripts/blender. Tests: heavy-test beside this file."""
-import argparse, ctypes, fcntl, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, ctypes, fcntl, json, os, re, shutil, signal, subprocess, sys, threading, time
 
 libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
 def sysctl(name, buf):
@@ -286,8 +287,8 @@ def stop(t, why):
     t['stopped'] = why; save(t); os.makedirs(DIR + 'stopped', exist_ok=True); open(f'{DIR}stopped/{t["pid"]}', 'w').write(why + '\n')   # (for shell scripts: godot.sh shows it)
     log('STOP', t['key'], f'({t["now"]:.1f} GB):', why, f'| {level()}% free, swap {swap():.1f} GB')
     for p in t['kids']:
-        try: os.kill(p, signal.SIGTERM)
-        except ProcessLookupError: pass
+        signal_to(p, signal.SIGTERM)
+        if p in HUSHED: signal_to(p, signal.SIGCONT)                          # (a paused program only hears it once it goes on)
 def stray(t, kids, now):
     """A job still "waiting" whose turn-taker is gone, but whose program runs: count it (23 Dec, a 10 GB game ran 3 minutes unseen)"""
     if t['state'] != 'wait' or now - t['beat'] < 20: return
@@ -296,13 +297,53 @@ def stray(t, kids, now):
 def stoppable(run):
     """who may be stopped when memory runs out, best first: the newest, but never one that was stopped twice already (it would start over for ever)"""
     return sorted((t for t in run if t['restart'] and not t.get('stopped') and t.get('stops', 0) < 2), key=lambda t: (t.get('stops', 0), -t['start']))
+# ---- his voice first: VoiceFlow keeps DIR/talking (its pid) while he dictates. Memory isn't what the two share, the graphics chip is: a 0.4 GB render took all of it and his
+# words came 14.6 s late (30 Dec). So jobs that use the chip stand still until his text is in. They keep their memory, so nothing goes to swap that wasn't there.
+TALK = 900                                                                   # a note older than this is a forgotten one
+HUSHED = {}; PLAYS = [False]                                                 # {pid: job} paused by us (never what disk-guard paused)
+def talking():
+    try: return time.time() - os.stat(DIR + 'talking').st_mtime < TALK and alive(int(open(DIR + 'talking').read()))
+    except (OSError, ValueError): return False
+def on_gpu():                                                                # who has the graphics chip open (20 ms)
+    return {int(p) for p in re.findall(r'"IOUserClientCreator" = "pid (\d+)', subprocess.run(['/usr/sbin/ioreg', '-r', '-c', 'IOAccelerator', '-l'], capture_output=True, text=True, errors='replace').stdout)}
+def signal_to(pid, s):
+    try: os.kill(pid, s); return True
+    except (ProcessLookupError, PermissionError): return False
+def hush():
+    kids = tree(); run = [t for f in os.listdir(DIR + 'tickets') if f.endswith('.json') for t in [read(DIR + 'tickets/' + f, None)] if t and t['state'] == 'run']; job = {p: t['key'] for t in run for p in (t['pid'], *t['kids'], *under(t['pid'], kids))}
+    new = {p: job[p] for p in (set(job) if os.environ.get('HEAVY_GPU') == 'all' else on_gpu() & set(job)) if p != os.getpid() and p not in HUSHED and not frozen(p)}
+    if not new: return
+    HUSHED.update(new); write(DIR + 'hushed.json', {str(p): k for p, k in HUSHED.items()})   # (written first: a keeper that is killed now leaves a list for the next one)
+    for p in new: signal_to(p, signal.SIGSTOP)
+    log('HUSH ', *sorted(set(new.values())), 'stands still while Zac dictates')
+def unhush():
+    try: theirs = set(open(os.path.expanduser('~/Library/Application Support/disk-guard/paused')).read().split())
+    except OSError: theirs = set()
+    for p in HUSHED:
+        if str(p) not in theirs: signal_to(p, signal.SIGCONT)
+    log('GO ON', *sorted(set(HUSHED.values()))); HUSHED.clear(); write(DIR + 'hushed.json', {})
+def listener():
+    HUSHED.update({int(p): k for p, k in read(DIR + 'hushed.json', {}).items()}); look = 0
+    while True:
+        try:
+            if talking() and not PLAYS[0]:
+                if time.time() > look: hush(); look = time.time() + .7        # (again and again: a render may only open the chip while he talks)
+            elif HUSHED: unhush(); look = 0
+            else: look = 0
+        except Exception as e: log('hush:', repr(e)); time.sleep(1)
+        time.sleep(.1)
 def keeper():
     k = open(DIR + 'keeper.lock', 'a')
     try: fcntl.flock(k, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: return
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); threading.Thread(target=listener, daemon=True).start()
+    try: keep()
+    finally:
+        if HUSHED: unhush()
+def keep():
     low = idle = told = 0; hist = []; calm = 0; base = []
     while idle < 20:
-        kids = tree(); zac = zac_playing(); now = time.time(); lv = level(); DISK[0] = disk(); ZAC[0] = zac_here(); hist = [(a, s) for a, s in hist if now - a < 10] + [(now, swap())]; grow = hist[-1][1] - min(s for _, s in hist)
+        kids = tree(); zac = PLAYS[0] = zac_playing(); now = time.time(); lv = level(); DISK[0] = disk(); ZAC[0] = zac_here(); hist = [(a, s) for a, s in hist if now - a < 10] + [(now, swap())]; grow = hist[-1][1] - min(s for _, s in hist)
         with locked():
             T = tickets(); idle = 0 if T else idle + 1
             for t in T: stray(t, kids, now)
@@ -311,7 +352,7 @@ def keeper():
                 own = {x for c in T if c.get('in') == t['id'] for x in (c['pid'], *c['kids'], *under(c['pid'], kids))}   # (what a job inside this one uses is on that one's ticket)
                 t['kids'] = sorted({*([t['pid']] if t['kind'] in ('tool', 'ai') else []), *under(t['pid'], kids), *(p for p in t['kids'] if alive(p) and p in {x for v in kids.values() for x in v})} - own); t['now'] = round(sum(map(size, t['kids'])), 2)
                 t['peak'] = max(t['peak'], t['now']); t['need'] = grown(t, now); ice = any(map(frozen, t['kids']))
-                if ice and not t.get('frozen'): log('FROZEN', t['key'], 'is paused by something (disk-guard?), it keeps its memory until it goes on')
+                if ice and not t.get('frozen') and not HUSHED.keys() & set(t['kids']): log('FROZEN', t['key'], 'is paused by something (disk-guard?), it keeps its memory until it goes on')
                 t['frozen'] = ice; save(t)
             base = (base + [rest({p for t in run for p in t['kids']})])[-20:]   # (the middle of the last half minute: a compiler's blip shouldn't hold the queue up)
             write(DIR + 'mac.json', {'playing': zac, 'here': ZAC[0], 'base': round(sorted(base)[len(base) // 2], 1), 'at': now, 'outside': {k: round(v, 1) for k, v in OUT.items() if v > 1.5}})
@@ -397,7 +438,7 @@ def status():
     with locked(): T = tickets()
     now = time.time(); SHARE.update(read(DIR + 'share.json', {})); z = read(DIR + 'mac.json', {}); BASE[0] = z.get('base', 7.); ZAC[0] = zac_here(); DISK[0] = disk(); f = level() / 100 * TOTAL; eta = forecast(T, now); W = line(T, now)
     print(f'{max(room(T, f), 0):.0f} of {TOTAL:.0f} GB to give out (everything else holds {BASE[0]:.0f}), swap in use {swap():.1f} GB, disk {disk():.0f} GB free' + (', Zac is at the Mac (a bit more kept free for him)' if ZAC[0] else ', a little spill allowed' if spill_ok() else ''))
-    for t in sorted((t for t in T if t['state'] == 'run'), key=lambda t: t['start']): print(f'  running  {t["key"]:46s} {t["now"]:5.1f} GB of {t["need"]:.1f}  {now - t["start"]:.0f}s of about {t["secs"]:.0f}' + (' PAUSED by something (disk full?)' if t.get('frozen') else ''))
+    for t in sorted((t for t in T if t['state'] == 'run'), key=lambda t: t['start']): print(f'  running  {t["key"]:46s} {t["now"]:5.1f} GB of {t["need"]:.1f}  {now - t["start"]:.0f}s of about {t["secs"]:.0f}' + ((' PAUSED while Zac dictates' if talking() else ' PAUSED by something (disk full?)') if t.get('frozen') else ''))
     for i, t in enumerate(sorted(W, key=lambda t: eta.get(t['id'], 1e9)), 1):
         print(f'  {i}. {"FIRST " if vip(t, now) and t["held"] else "HELD  " if t["held"] else "waits "} {t["key"]:46s} {now - t["t0"]:.0f}s, ' + (f'about {eta[t["id"]] / 60:.0f} min to go' if t['id'] in eta else 'no time known') + f': {t["why"]}')
     if zac_playing(): print('  Zac is playing: hold heavy work until he stops')
