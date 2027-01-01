@@ -72,7 +72,7 @@ if part in ('all', 'rules'):
     check('small ones may pass a big one that has just come', go(t('small'), [R('blender', 6), w2]))
     check('but not one past the limit', not go(t('small'), [R('blender', 6), W]))
     check('one that fits beside the held job may still go', go(t('other', need=2), [R('blender', 6, start=NOW - 400), W]))
-    check('and only as many as leave its space', not go(t('other', need=2), [R('blender', 6, start=NOW - 400), R('other', 2, start=NOW - 5), W]))
+    check('and only as many as leave its space', not go(t('other', need=2, secs=400), [R('blender', 6, start=NOW - 400), R('other', 2, start=NOW - 5), W]))
     check('a held job may use half the margin', go(t('blender', need=10.6, ago=h.LIMIT + 9), [R('other', 7)]) and not go(t('blender', need=10.6), [R('other', 7)]))
     G = t('world', need=22, ago=h.LIMIT + 60)
     check('too big for everything: the Mac empties for it', not go(t('small', need=1), [R('blender', 6), G]) and go(G, []))
@@ -80,11 +80,24 @@ if part in ('all', 'rules'):
     check('the session that used least goes first', not go(a, [b]) and go(b, [a]))
     h.SHARE['greedy']['turn'] = NOW - 10; Q = [t('blender', who='greedy', need=9, ago=900 - i) for i in range(6)]; o = t('blender', who='modest', need=9, ago=h.LIMIT + 1)
     check('six old jobs of one session do not go before another\'s one', h.line([*Q, o], NOW)[0] is o and sum(x['held'] > 0 for x in Q) == 0)
-    h.SHARE.clear(); q = t('other', who='a', ago=20); old = t('blender', who='a', ago=500); h.started(q, [q, old], NOW)
+    h.SHARE.clear(); q = t('other', who='a', ago=20); old = t('blender', who='a', ago=h.LIMIT + 200); h.started(q, [q, old], NOW)
     check('a session\'s own quick job does not reset the clock of its old one', not h.SHARE and h.line([old], NOW)[0]['held'] > 0)
     h.SHARE.clear(); T = [R('blender', 10, start=NOW - 30, secs=90), t('blender', need=12, id='x', ago=20), t('small', need=12, id='y', ago=10)]; f = h.forecast(T, NOW)
     check('every waiting job is told a rough time', set(f) == {'x', 'y'} and 55 <= f['x'] <= 65 and f['y'] > f['x'], str({k: round(v) for k, v in f.items()}))
 
+    # ---- short jobs first, and every check its own size (1 Jan 2027)
+    h.SHARE.clear(); r = [R('headless', 5), R('headless', 5)]; r1 = R('blender', 10); q = t('headless', need=.7, secs=5, ago=10); l = t('headless', need=6, secs=300, ago=900)
+    check('a 5-second check goes before a 5-minute run that came first', h.line([r1, l, q], NOW)[0] is q)
+    l = t('headless', need=6, secs=100, ago=1700); q = t('headless', need=5, secs=90, ago=5); check('but a long one that has waited moves up', h.line([r1, q, l], NOW)[0] is l)
+    C = {'headless creed headless world': [[.2, 7], [4.6, 10], [.2, 52]], 'headless creed headless World world/map': [[10.5, 159]] * 5}; k = 'headless creed headless check '
+    check('a check nobody measured is booked like the checks, not like the whole map', h.guess(k + 'drop', 'headless', None, C)[0] <= 5.1)
+    check('a measured one at its own size, whatever the others take', h.guess(k + 'drop', 'headless', None, {**C, k + 'drop': [[.5, 1]], k + 'world': [[4.6, 10]]})[0] < 1 and h.guess(k + 'world', 'headless', None, {**C, k + 'drop': [[.5, 1]], k + 'world': [[4.6, 10]]})[0] > 4.6)
+    p = subprocess.Popen(['/bin/zsh', '-c', 'sleep 5; :', 'x', '--headless', '--', '--check=drop', '--mute']); time.sleep(.3)
+    check('the name of a check is read from the launcher, other jobs keep theirs', h.check_name('headless creed headless world', p.pid) == k + 'drop' and h.check_name('headless creed headless World', p.pid) == 'headless creed headless World' and h.check_name('blender film world', p.pid) == 'blender film world' and h.check_name('headless creed headless world', os.getpid()) == 'headless creed headless world'); p.kill()
+    h.learn({'key': k + 'drop', 'peak': 0.}, 1); h.learn({'key': 'small odd', 'peak': 0.}, 1); check('a one-second check teaches its size, a job that never got going does not', h.sizes().get(k + 'drop') == [[.5, 1]] and 'small odd' not in h.sizes())
+
+    ai = R('ai', 11.7, start=NOW - 640, secs=120); w = t('world', need=17, ago=h.LIMIT + 300)
+    check('a job that runs far past its time does not stop the whole queue for the big one behind it', go(t('headless', need=3, secs=30), [ai, w]) and not go(t('headless', need=3, secs=900), [ai, w]))
     # ---- Zac is at the Mac (23 Dec): everything goes on, a bit more memory stays free
     h.ZAC[0] = True; check('while Zac uses the Mac two jobs still run, but more memory stays free for him', go(t('blender', need=7), [R('blender', 7)]) and not go(t('blender', need=9), [R('blender', 7)])); h.ZAC[0] = False
     check('and it is used again when he is gone', go(t('blender', need=9), [R('blender', 7)]))
@@ -128,6 +141,8 @@ if part in ('all', 'rules'):
     check('one session with 25 jobs against four with one each: the four go first', w <= 5 * 120, f'longest of the four {w}s, of the greedy one {max(x[2] for x in out)}s')
     out, _ = play([('s', 'small', 4, 40, i * 15) for i in range(200)] + [('b', 'blender', 6, 90, i * 60) for i in range(30)] + [('huge', 'world', 20, 200, 100)]); w = next(x[2] for x in out if x[0] == 'huge')
     check('a job too big to fit beside anything gets the Mac to itself', w <= h.LIMIT + 91, f'waited {w}s')
+    out, _ = play([(f's{i % 5}', 'headless', 6, 200, i * 60) for i in range(40)] + [(f's{i % 5}', 'headless', 1, 5, 300 + i * 200) for i in range(30)]); a = [x[2] for x in out if x[1] == 1]; b = [x[2] for x in out if x[1] == 6]
+    check('quick checks pass a long row of big runs', sum(a) / len(a) < 180, f'middle wait {sum(a) / len(a):.0f}s, the big ones {sum(b) / len(b):.0f}s')
 
 if part in ('all', 'real'):                                                  # real programs, small numbers, each group in its own folder, side by side
     def env(**a): d = tempfile.mkdtemp(); return d, {**os.environ, 'HEAVY_DIR': d, 'HEAVY_WHO': 'test', 'HEAVY_DISK': '99', 'HEAVY_HERE': '0', **a}

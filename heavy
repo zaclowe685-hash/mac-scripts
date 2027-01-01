@@ -12,7 +12,8 @@ How it decides
   room     the Mac's memory, minus everything else that's open, minus what every running job needs, minus MARGIN; and never more than what is really free.
   sizes    learned: the most it used in its last 5 runs. A name never seen before counts as big as the biggest of the last 8 jobs like it (same script,
            other scene or place), then --gb, then DEFAULT; once it has run a while the booking comes down to what it really took.
-  turns    the session (chat) that has used the least lately goes first. Anything that fits may start meanwhile, so memory isn't left idle.
+  turns    short and small jobs go first, and every job moves up while it waits; what its session (chat) used lately counts a little against it (1 Jan 2027, before
+           that the session that had used least went first). Anything that fits may start meanwhile, so memory isn't left idle.
   limit    the job that has been first in its session's line for LIMIT seconds is HELD: from then on nothing may start that could delay it. It goes as soon
            as the jobs that were already running end, and may use half the margin. A session with many jobs has one in line at a time, so it can't take everybody's turns.
   first    "heavy first" (25 Dec, Zac: "jump the queue ... make easier if I want to do it again"): one chat at a time goes to the head of the line, and nothing may
@@ -43,7 +44,10 @@ SPILL = 0.0; ROOMY = 30                                                      # w
 BRAKE = 12.0                                                                 # never more than this many GB of swap on the disk (30 - 12 is still above the cap)
 MARGIN = 3.0                                                                # GB always left free (replayed 23 Dec: 3 spills a quarter less than 2 in the same time; 4 and 5 are only slower)
 EASE = 300
-LIMIT = 300                                                                 # seconds first in line before a job is held (from the 23 Dec replay)
+LIMIT = 1800                                                                # seconds first in line before a job is held. (1 Jan 2027: it was 300. With six sessions everybody was held, so the queue went by age
+                                                                             # and memory was kept empty for big jobs: replayed, that alone made a one-minute check wait 18 minutes)
+DOUBT = 300                                                                  # seconds first in line before a size that is only a guess starts to come down
+SHARED = .1                                                                  # how much a session's recent use counts against its next job, next to that job's own size
 DEFAULT = {'small': 3.5, 'headless': 5.0, 'world': 17.0, 'blender': 7.0, 'ai': 10.0, 'other': 4.0, 'tool': 1.8}   # GB until anything like it was measured
 MOST = {'small': 2, 'headless': 2, 'world': 1, 'blender': 2, 'ai': 1, 'other': 4, 'tool': 8}                    # at once (measured: 3 small pictures at once are slower than 2)
 CLASH = {('world', 'small'), ('world', 'headless'), ('world', 'ai')}         # never together (graphics hang, CREED spec section 0)
@@ -98,6 +102,9 @@ def tickets():
 
 # ---- sizes: {name: [[GB, seconds], ... last 5]}
 def family(key):                                                             # names that load much the same, nearest first: the place or the scene's own words left off, then its project
+    c = re.match(r'(.* )check [\w-]+$', key)                                 # one of CREED's checks: like the other checks, else like all of them under the one name they had until 1 Jan 2027
+    if c: return [c[1] + 'check', c[1] + 'world']
+    if re.match(r'\w+ creed \w+ world$', key): return [' '.join(key.split()[:3]), key]
     k = ' '.join(w for w in key.split() if not w.startswith('/')); peek = ' peek' if k.endswith(' peek') else ''; m = re.match(r'blender film \S+', k)
     if m: return [m[0] + peek, 'blender film' + peek]
     return [re.sub(r'/[^/ ]*$', '/', k) if '/' in k else re.sub(r'[-_ ][^-_ ]*$', '', k), ' '.join(re.split('[-_ ]', k)[:3])]
@@ -121,8 +128,8 @@ def middling(key, kind, gb, S):
     return gb or DEFAULT[kind]
 def sizes(): return read(DIR + 'sizes.json', None) or {k: [[p, 120] for p in v] for k, v in read(DIR + 'peaks.json', {}).items()}
 def learn(t, secs):
-    if t['peak'] < .5 and secs < 5 or t.get('stopped'): return               # it never got going, or was stopped halfway: that says nothing about its size
-    S = sizes(); v = S.pop(t['key'], []); S[t['key']] = (v + [[round(t['peak'], 1), round(secs)]])[-5:]; write(DIR + 'sizes.json', S)
+    if t['peak'] < .5 and secs < 5 and ' check ' not in t['key'] or t.get('stopped'): return               # it never got going, or was stopped halfway: that says nothing about its size
+    S = sizes(); v = S.pop(t['key'], []); S[t['key']] = (v + [[round(max(t['peak'], .5 if ' check ' in t['key'] else 0), 1), round(secs)]])[-5:]; write(DIR + 'sizes.json', S)
     write(DIR + 'peaks.json', {k: [p for p, _ in v] for k, v in S.items()})  # (so the older heavy can come back any time)
 
 # ---- shares: what each session used lately (GB x minutes, half forgotten after HALF) and when its last turn in line was
@@ -185,29 +192,34 @@ def vip(t, now): return SHARE.get(t['who'], {}).get('first', 0) > now
 def go_first(who, now, on=True):
     for s in SHARE.values(): s.pop('first', None); s.pop('moved', None)       # one chat at a time: the newest wish counts
     if on: credit(who, 0, now); SHARE[who].update(first=now + FIRST, moved=now)
+def cost(t, share, now):
+    """Short and small first (1 Jan 2027, Zac: "the queue system isn't rewarding the very short jobs over the long jobs"): GB x minutes of the job, plus a part of what its
+    session used lately, over the time it has waited, so a long one moves up too and nobody is passed for ever."""
+    return (t['need'] * t['secs'] / 60 + SHARED * share) / (t['secs'] + 60 + max(0, now - t['t0']))
 def line(T, now, small=None):
-    """Everybody who waits, in order: held ones first, then the session that used least. Sets t['held'] = when it became held, or 0."""
+    """Everybody who waits, in order: held ones first, then the lowest cost (above). Sets t['held'] = when it became held, or 0."""
     W = sorted((t for t in T if t['state'] == 'wait' and small in (None, tool(t))), key=lambda t: (t['t0'], t['id'])); first = {}; live = {}
     for t in T:
         if t['state'] == 'run': live[t['who']] = live.get(t['who'], 0) + t['need'] * (now - t['start']) / 60
     for t in W: t['held'] = 0; first.setdefault(t['who'], t)
     for t in first.values():
         big = t.get('big', t['need'])
-        h = max(t['t0'], SHARE.get(t['who'], {}).get('turn', 0)) + LIMIT
-        if vip(t, now): h = min(h, max(t['t0'], SHARE[t['who']]['moved']))
+        since = max(t['t0'], SHARE.get(t['who'], {}).get('turn', 0)); h = since + LIMIT; d = since + DOUBT
+        if vip(t, now): h = min(h, max(t['t0'], SHARE[t['who']]['moved'])); d = min(d, h)
         t['held'] = h if now >= h else 0
         # A guess that keeps a job (and all behind it) waiting comes down to its family's middle size within EASE seconds (23 Dec replay: a picture booked at 12.6 GB used 3.2)
-        t['need'] = round(max(t['low'], big - (big - t['low']) * max(0, now - h) / EASE), 1) if not t.get('sure', True) and t.get('low', big) < big else big
-    return sorted(W, key=lambda t: (-1 if vip(t, now) else 0, t['held'], t['t0']) if t['held'] else (1, used(t['who'], now) + live.get(t['who'], 0), t['t0']))
+        t['need'] = round(max(t['low'], big - (big - t['low']) * max(0, now - d) / EASE), 1) if not t.get('sure', True) and t.get('low', big) < big else big
+    return sorted(W, key=lambda t: (-1 if vip(t, now) else 0, t['held'], t['t0']) if t['held'] else (1, cost(t, used(t['who'], now) + live.get(t['who'], 0), now), t['t0']))
 def harmless(me, w, T):
     """True if w could still start the moment the jobs that were running when it became held are gone, with me running too"""
     late = [t for t in T if t['state'] == 'run' and t['start'] > w['held']] + [me]
     return not any(clash(t, w) for t in late) and sum(t['kind'] == w['kind'] for t in late) < MOST[w['kind']] and w['need'] + booked([{**t, 'state': 'run'} for t in late] + [t for t in T if tool(t) and t not in late], w) <= most()
-BRIEF = 600                                                                  # seconds a held job may be passed by jobs that will be done before its place is free
+BRIEF = 1800                                                                 # seconds a held job may be passed by jobs that will be done before its place is free
 def brief(me, w, T, now):
-    """True if I should be finished before w could start anyway (each running job is expected to take its usual time)"""
+    """True if I should be finished before w could start anyway (each running job is expected to take its usual time; one that is past it, half as long again as it
+    has run: on 1 Jan 2027 a training run took 12 minutes instead of 2, "done any moment now" all the while, and nothing else started for 7 of them)"""
     if now - w['held'] > BRIEF: return False
-    run = [t for t in T if t['state'] == 'run']; end = lambda t: max(t['start'] + t['secs'], now + 5)
+    run = [t for t in T if t['state'] == 'run']; end = lambda t: t['start'] + t['secs'] if now < t['start'] + t['secs'] else now + max(5, (now - t['start']) / 2)
     for e in sorted({end(t) for t in run}):
         rest = [t for t in run if end(t) > e]
         if not any(clash(t, w) for t in rest) and sum(t['kind'] == w['kind'] for t in rest) < MOST[w['kind']] and (not rest or w['need'] + booked(rest + [t for t in T if tool(t) and t not in rest], w) <= most() + bonus()):
@@ -384,16 +396,21 @@ def inside(pid):
             pid = up.get(pid, 0)
     except Exception: pass                                                   # no queue yet, or it can't be read: an ordinary job
 def chat(): return os.environ.get('HEAVY_WHO') or os.environ.get('T3CODE_THREAD_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID') or os.getcwd()
+def check_name(key, pid):
+    """CREED's launcher calls every check "headless world". They take 0.1 to 4.6 GB, so one big one made them all wait for 5 GB (1 Jan 2027: an hour for a one-second check). Each gets its own name."""
+    if not key.endswith(' world') or not key.split()[1:2] == ['creed']: return key
+    c = re.search(r' --check=([\w-]+)', subprocess.run(['/bin/ps', '-ww', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True).stdout)
+    return f'{key[:-6]} check {c[1]}' if c else key
 def take(a, pid, t0=None, stops=0, parent=None):
     try: os.remove(f'{DIR}stopped/{pid}')                                      # (an old note for a program that had this number before)
     except OSError: pass
     os.makedirs(DIR + 'tickets', exist_ok=True); now = time.time(); key = a.key if a.key and a.key.startswith(a.kind) else f'{a.kind} {a.key or "?"}'
-    who = chat()
+    key = check_name(key, pid); who = chat()
     t = dict(id=f'{pid}-{int(now * 1000)}', pid=pid, kids=[], kind=a.kind, key=key, who=who, restart=a.restart, state='wait', t0=t0 or now, beat=now, start=0, now=0., peak=0., why='', held=0, stops=stops, **({'in': parent['id']} if parent else {}))
     t['need'], t['secs'], t['sure'] = guess(key, a.kind, a.gb, sizes()); t['big'] = t['need']; t['low'] = min(t['need'], middling(key, a.kind, a.gb, sizes())); told = None; t1 = now
     with locked():                                                           # asked before and the turn-taker was killed (T3 ends a chat's Python programs 2 minutes after its turn): keep the old place in line
         for x in tickets():
-            if x['pid'] == pid and x['state'] == 'wait' and x['key'] == key: t['t0'] = min(t['t0'], x['t0']); drop(x)
+            if x['pid'] == pid and x['state'] == 'wait' and x['kind'] == a.kind: t['t0'] = min(t['t0'], x['t0']); drop(x)
     while True:
         if not alive(pid): sys.exit(1)
         if not keeper_up(): wake()
