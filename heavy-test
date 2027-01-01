@@ -38,6 +38,9 @@ if part in ('all', 'rules'):
     j = R('blender', 11.7, 6.5, start=NOW - 100); j['peak'] = 6.5; k = {**j, 'sure': True}; n = {**j, 'start': NOW - 20}; big = {**k, 'now': 16.}
     check('a guess that was too big comes down once the job has settled', 6.5 < h.grown(j, NOW) < 8 and h.grown(k, NOW) == 11.7 and h.grown(n, NOW) == 11.7)
     check('a job past its booking takes the bigger number', h.grown(big, NOW) == 16)
+    check('a measured size comes down once the job has run twice its usual time', 6.5 < h.grown({**k, 'start': NOW - 130}, NOW) < 8)
+    check('a tiny check starts beside two long headless tests', go(t('headless', need=.7, secs=2), [R('headless', 6), R('headless', 6)]))
+    check('a big one still waits for its memory', not go(t('headless', need=7), [R('headless', 6), R('headless', 6)]))
     # ---- what went wrong in the replay of 01:52-03:50
     O = {'headless creed headless World': [[19.7, 236]]}; O2 = {**O, 'headless creed headless world a': [[.2, 5], [.2, 6]], 'headless creed headless world b': [[3.9, 8]]}
     check('one odd reading never counts for more than twice the usual', h.guess('headless creed headless x', 'headless', None, O)[0] <= 10.7)
