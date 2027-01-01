@@ -25,7 +25,6 @@ PROJECTS=(
   "voiceflow/dev/realvoice"   # his dictation recordings -> voiceflow-recordings, PRIVATE
   "gambit"
   "model-duel"
-  "scenes"
   "island"
   "master"
   "study-packs"
