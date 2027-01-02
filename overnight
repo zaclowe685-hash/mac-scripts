@@ -312,7 +312,7 @@ HELPERS_ON = """- Helpers (Zac's rule): you own this job. You plan, decide, make
   Give each helper an exact brief and ask for paths, line numbers and key lines back so you never re-read. Never use general-purpose, forks or a model override (those cost Opus prices), and never a Workflow. Note in {progress} which helpers did what, and say it in one line in {done}."""
 HELPERS_OFF = '- Do not use subagents: this is a game, and games are Opus only.'
 HELPERS_CREED = ('- Do not use subagents (games are Opus only), except the ONE allowed: subagent_type "creed-critic" '
-                 '(model opus or fable) to score screenshots with ~/creed/tools/shots/CRITIC.md.')
+                 '(model opus, never fable) to score screenshots with ~/creed/tools/shots/CRITIC.md.')
 
 PROMPT_LIMIT = ('The usage limit has reset. Carry on with the brief exactly where you stopped (check {progress} '
                 'and git status first if you are unsure). Remember: when everything is finished, write {done}.')

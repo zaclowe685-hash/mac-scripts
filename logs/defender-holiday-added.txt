@@ -59,3 +59,8 @@
 /Users/zac09/quote-backups
 /Users/zac09/reference
 /Users/zac09/dad-60-film-rejected
+/Users/zac09/reel
+/Users/zac09/.heavy
+/Users/zac09/gambit-look
+/Users/zac09/.creed-live
+/Users/zac09/salvo
